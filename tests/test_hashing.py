@@ -115,3 +115,14 @@ def test_evict_keeps_the_content_and_reports_whether_it_ran(tmp_path):
         assert ran is True
     (tmp_path / "empty").write_bytes(b"")
     hs.evict(tmp_path / "empty")                     # zero-length: no mmap, no error
+
+
+def test_a_nocache_hash_evicts_the_file_first(tmp_path, monkeypatch):
+    p = tmp_path / "f"
+    p.write_bytes(b"x" * 10)
+    calls = []
+    real = hs.evict
+    monkeypatch.setattr(hs, "evict", lambda q: (calls.append(q), real(q))[1])
+    hs.hash_file(p, nocache=True)
+    hs.hash_file(p)                                   # cached read: no eviction
+    assert calls == [p]

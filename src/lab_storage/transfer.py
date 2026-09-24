@@ -189,6 +189,11 @@ class NotDurable(RuntimeError):
     recorded. Rerunning the move finds the identical destination and finishes."""
 
 
+class SourceChanged(RuntimeError):
+    """The source changed while it was being moved (a file added, removed or modified). Both
+    copies were kept and nothing was recorded; stop the writer and rerun the move."""
+
+
 # Only macOS has a stronger flush than fsync (F_FULLFSYNC); elsewhere fsync + os.sync is the
 # best available, so an unconfirmed strong flush is fatal only on macOS.
 STRICT_DURABILITY = sys.platform == "darwin"
@@ -201,7 +206,7 @@ class ConflictError(RuntimeError):
         self.key, self.diff = key, diff
         kind = "only mutable sidecar files differ" if diff.sidecar_only else "data differs"
         super().__init__(
-            f"{key}: destination already exists and the copies diverged after the move "
+            f"{key}: the destination already holds different content for this key "
             f"({kind}; differ={diff.differ}, only_source={diff.only_a}, "
             f"only_destination={diff.only_b}). Resolve with keep=source|destination|both.")
 
@@ -238,6 +243,52 @@ def _needed_bytes(src: Path, alloc_unit: int, appledouble: bool) -> int:
     return fsutil.space_needed(sizes, n_dirs, alloc_unit, appledouble=appledouble)
 
 
+def _canon(p: Path) -> str:
+    s = hashing.nfc(os.path.realpath(p))
+    return s.casefold() if sys.platform in ("darwin", "win32", "cygwin") else s
+
+
+def _overlap(src: Path, dst: Path) -> str | None:
+    """Why src and dst are the same folder or nested, or None. A move between overlapping
+    paths would delete the only copy (review C1, measured)."""
+    a, b = _canon(src), _canon(dst)
+    if a == b or (dst.exists() and os.path.samefile(src, dst)):
+        return "source and destination are the same folder"
+    if b.startswith(a.rstrip(os.sep) + os.sep):
+        return "destination is inside the source"
+    if a.startswith(b.rstrip(os.sep) + os.sep):
+        return "source is inside the destination"
+    return None
+
+
+def _snapshot(root: Path) -> tuple:
+    """(rel, size, mtime_ns) per file plus the folder list -- cheap change detection."""
+    files = []
+    for rel in hashing.iter_files(root):
+        st = (root / rel).stat()
+        files.append((rel, st.st_size, st.st_mtime_ns))
+    return tuple(files), tuple(_iter_dirs(root))
+
+
+def _require_unchanged(src: Path, before: tuple, key: str) -> None:
+    if _snapshot(src) != before:
+        raise SourceChanged(f"{key}: the source changed during the move; both copies were "
+                            "kept and nothing was recorded. Stop the writer and retry.")
+
+
+def _prune_partial(partial: Path, src: Path) -> None:
+    """Make an OWNED partial hold nothing that is no longer in src (files deleted from the
+    source since an interrupted attempt), so the renamed dataset is exactly the verified set."""
+    keep_files = {hashing.nfc(r) for r in hashing.iter_files(src)}
+    keep_dirs = {hashing.nfc(d) for d in _iter_dirs(src)}
+    for rel in hashing.iter_files(partial):
+        if rel != JOURNAL_NAME and hashing.nfc(rel) not in keep_files:
+            (partial / rel).unlink()
+    for rel in reversed(_iter_dirs(partial)):
+        if hashing.nfc(rel) not in keep_dirs:
+            fsutil.remove_tree(partial / rel)
+
+
 def cleanup_partial(dst: Path) -> bool:
     """Remove <dst>.partial only if it carries OUR journal (another tool's staging dir on a
     shared drive is left alone). Returns True when something was removed."""
@@ -266,8 +317,11 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
         if reason:
             raise Refused(reason)
     with (lock(key) if lock is not None else nullcontext()):
+        why = _overlap(src, dst)
+        if why:
+            raise Refused(f"{key}: {why}; refusing (it would delete the only copy)")
         try:
-            hashing.iter_files(src)                # exFAT cannot hold symlinks: refuse up front
+            before = _snapshot(src)                # also refuses symlinks up front
         except hashing.SymlinkInDataset as e:
             raise Refused(f"{key}: contains symlinks ({', '.join(e.paths)}); "
                           "replace them with real files or remove them first") from e
@@ -281,11 +335,19 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
                 raise ConflictError(key, diff)
             res = MoveResult("already_present", key, a.hexdigest, a.n_files, a.size_bytes)
             res.device_flushed = _require_durable(dst, key)   # an earlier run may not have
+            _require_unchanged(src, before, key)
             if on_committed:
                 on_committed(res)
             fsutil.remove_tree(src)
             return res
         dst.parent.mkdir(parents=True, exist_ok=True)
+        partial = dst.with_name(dst.name + fsutil.PARTIAL_SUFFIX)
+        journal = partial / JOURNAL_NAME
+        if partial.exists():
+            if not journal.exists():
+                raise Refused(f"{key}: {partial.name} exists but is not owned by lab-storage "
+                              "(no journal); another tool may be using it. Remove it by hand.")
+            _prune_partial(partial, src)
         from .drives import alloc_unit as _alloc, fs_type_of
         try:
             unit = alloc_unit or _alloc(str(dst.parent))
@@ -299,8 +361,6 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
         if need > free:
             raise Refused(f"{key}: needs {need} bytes on the destination "
                           f"(allocation unit {unit}), only {free} free")
-        partial = dst.with_name(dst.name + fsutil.PARTIAL_SUFFIX)
-        journal = partial / JOURNAL_NAME
         try:
             copy = copy_tree(src, partial, on_progress=on_progress, cancel=cancel,
                              journal=journal)
@@ -315,9 +375,10 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
         if not copy.verified:
             fsutil.remove_tree(partial)
             raise VerifyError(f"{key}: " + "; ".join(copy.errors))
-        journal.unlink(missing_ok=True)
         os.replace(partial, dst)
-        strong = _require_durable(dst, key)        # the rename is durable before anything else
+        (dst / JOURNAL_NAME).unlink(missing_ok=True)   # after the rename: a failed rename
+        strong = _require_durable(dst, key)            # still leaves an owned partial
+        _require_unchanged(src, before, key)
         th = hashing.TreeHash.from_files(copy.digests)   # verified digests: no 2nd drive read
         res = MoveResult("moved", key, th.hexdigest, th.n_files, th.size_bytes, copy,
                          device_flushed=strong and copy.device_flushed)

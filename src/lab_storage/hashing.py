@@ -121,6 +121,7 @@ def evict(path: Path) -> bool:
 def _hash_path(path: Path, nocache: bool) -> tuple[str, bool, int]:
     h = hashlib.sha256()
     if nocache:
+        evict(Path(path))                  # F_NOCACHE alone does not drop cached pages
         fd, bypassed = _open_nocache(Path(path))
     else:
         fd, bypassed = os.open(path, os.O_RDONLY), False

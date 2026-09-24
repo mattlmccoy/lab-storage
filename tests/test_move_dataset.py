@@ -1,5 +1,6 @@
 import contextlib
 import os
+import sys
 
 import pytest
 
@@ -166,7 +167,7 @@ def test_different_existing_destination_stops_with_a_per_file_diff(tmp_path):
     with pytest.raises(tr.ConflictError) as e:
         tr.move_dataset(src, dst, mutable_paths=("metadata.json",))
     assert e.value.diff.differ == ["metadata.json"] and e.value.diff.sidecar_only
-    assert "diverged after the move" in str(e.value)
+    assert "already holds different content" in str(e.value)
     assert src.exists() and (dst / "metadata.json").read_bytes() == b"2"
 
 
@@ -198,3 +199,77 @@ def test_cleanup_partial_removes_only_journal_owned_staging(tmp_path):
     assert tr.cleanup_partial(tmp_path / "a") is True
     assert tr.cleanup_partial(tmp_path / "b") is False
     assert not ours.exists() and theirs.exists()
+
+
+@pytest.mark.parametrize("case", ["same", "symlink_alias", "case_variant",
+                                  "dst_inside_src", "src_inside_dst"])
+def test_overlapping_source_and_destination_are_refused(tmp_path, case):
+    src = tmp_path / "l" / "run1"
+    _tree(src, {"a": b"1"})
+    if case == "case_variant" and sys.platform not in ("darwin", "win32"):
+        pytest.skip("case-insensitive file systems only")
+    if case == "symlink_alias":
+        (tmp_path / "alias").symlink_to(tmp_path / "l")
+    dst = {"same": src,
+           "symlink_alias": tmp_path / "alias" / "run1",
+           "case_variant": tmp_path / "l" / "RUN1",
+           "dst_inside_src": src / "inner",
+           "src_inside_dst": tmp_path / "l"}[case]
+    with pytest.raises(tr.Refused):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert (src / "a").read_bytes() == b"1"
+
+
+def test_already_present_verifies_the_destination_from_the_device(tmp_path, monkeypatch):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1", "b/c": b"2"})
+    _tree(dst, {"a": b"1", "b/c": b"2"})
+    evicted = []
+    real = tr.hashing.evict
+    monkeypatch.setattr(tr.hashing, "evict", lambda p: (evicted.append(tr.Path(p)), real(p))[1])
+    r = tr.move_dataset(src, dst)
+    assert r.state == "already_present"
+    assert dst / "a" in evicted and dst / "b" / "c" in evicted
+
+
+def test_a_file_added_to_the_source_during_the_copy_stops_the_move(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1" * 100, "b": b"2" * 100})
+    committed = []
+
+    def progress(done, total):
+        (src / "late.bin").write_bytes(b"late")
+
+    with pytest.raises(tr.SourceChanged):
+        tr.move_dataset(src, dst, on_progress=progress, on_committed=committed.append,
+                        free_bytes=1 << 30, appledouble=False)
+    assert (src / "late.bin").exists() and committed == []
+    with pytest.raises(tr.ConflictError):              # the rerun names the extra file
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert (src / "late.bin").exists()
+
+
+def test_a_foreign_staging_folder_is_refused_and_left_alone(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    foreign = dst.with_name("run1.partial")
+    _tree(foreign, {"foreign.bin": b"theirs"})
+    with pytest.raises(tr.Refused, match="not owned"):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert (foreign / "foreign.bin").read_bytes() == b"theirs"
+    assert not (foreign / tr.JOURNAL_NAME).exists()
+    assert (src / "a").exists() and not dst.exists()
+
+
+def test_a_resumed_partial_drops_files_no_longer_in_the_source(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1", "gone": b"2", "d/x": b"3"})
+    with pytest.raises(tr.Cancelled):
+        tr.move_dataset(src, dst, cancel=lambda: True, free_bytes=1 << 30, appledouble=False)
+    partial = dst.with_name("run1.partial")
+    _tree(partial, {"gone": b"2", "old_dir/y": b"4"})  # left by an earlier attempt
+    (src / "gone").unlink()
+    r = tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert r.state == "moved"
+    assert not (dst / "gone").exists() and not (dst / "old_dir").exists()
+    assert hs.tree_hash(dst).hexdigest == r.content_hash
