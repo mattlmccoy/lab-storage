@@ -93,7 +93,8 @@ def offload(key):
   mount. `.lab-storage.lock` stays on the drive permanently: never delete it or list it.
 
 ## Errors
-`Refused` (nothing was started or changed), `ConflictError`, `VerifyError` (copy removed, source
+`Refused` (source intact, nothing recorded; usually nothing written, but a verified copy may remain
+at the destination, which a rerun completes), `ConflictError`, `VerifyError` (copy removed, source
 intact), `NotDurable` and `SourceChanged` (both copies kept, nothing recorded), `SourceNotRemoved`
 (copy verified, source left over; see `.committed` and finish with `finish_source_removal`), `Cancelled` (partial kept, a rerun resumes it), `CatalogError`,
 `JobError` / `JobBusy`, `MarkerError`, `SymlinkInDataset`. Other I/O failures during a move raise

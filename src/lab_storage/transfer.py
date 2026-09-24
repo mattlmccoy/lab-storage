@@ -188,7 +188,9 @@ def copy_tree(src: Path, dst: Path, *, skip_identical: bool = True, overwrite: b
 
 
 class Refused(RuntimeError):
-    """The move was not started; nothing changed."""
+    """Refused: the source is intact and nothing was recorded. Usually nothing was written; if
+    the source could not be taken out of reach after the copy, a verified copy may remain at the
+    destination, and a rerun completes the move from it (already_present)."""
 
 
 class VerifyError(RuntimeError):
@@ -489,7 +491,7 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
             try:
                 cleanup_partial(dst)               # ENOSPC, I/O error, vanished source: no orphan
             except OSError as e:                   # keep the copy error as the one reported
-                logger.warning("could not remove %s.partial: %s", dst, e)
+                logger.warning("could not remove %s: %s", fsutil.partial_path(dst), e)
             raise
         if not copy.verified:
             fsutil.remove_tree(partial)
