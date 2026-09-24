@@ -7,12 +7,15 @@ Recovery. Linux and Windows rules are ported from FLIR/Vention and are not yet v
 """
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Callable, Iterable
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -38,12 +41,16 @@ def is_external(p: Partition, platform: str) -> bool:
     if "ro" in opts:
         return False
     if platform == "darwin":
+        name = Path(p.mountpoint).name
         return (p.mountpoint.startswith("/Volumes/") and "dontbrowse" not in opts
-                and Path(p.mountpoint).name != "Macintosh HD")
+                and "local" in opts                      # network shares lack "local"
+                and not name.startswith(".")             # hidden (e.g. Time Machine)
+                and "/." not in p.mountpoint[len("/Volumes"):]
+                and name != "Macintosh HD")
     if platform.startswith("linux"):
         return p.mountpoint.startswith(("/media/", "/run/media/", "/mnt/"))
     if platform in ("win32", "cygwin"):
-        if "cdrom" in opts or not p.fstype:
+        if "cdrom" in opts or "remote" in opts or not p.fstype:
             return False
         if "removable" in opts:
             return True
@@ -64,24 +71,45 @@ def _usage(mount: str) -> tuple[int, int, int]:
     return u.total, u.used, u.free
 
 
+def _windows_cluster_bytes(mount: str) -> int:
+    import ctypes
+    spc, bps, free_c, total_c = (ctypes.c_ulong() for _ in range(4))
+    ok = ctypes.windll.kernel32.GetDiskFreeSpaceW(
+        ctypes.c_wchar_p(mount), ctypes.byref(spc), ctypes.byref(bps),
+        ctypes.byref(free_c), ctypes.byref(total_c))
+    if not ok:
+        raise ctypes.WinError()
+    return int(spc.value * bps.value)
+
+
 def alloc_unit(mount: str) -> int:
-    """Allocation unit in bytes (exFAT SSD: 1 MiB, from statvfs f_frsize). 4096 if unknown."""
-    try:
-        st = os.statvfs(mount)
-        return int(st.f_frsize or st.f_bsize)
-    except (AttributeError, OSError):          # Windows: no statvfs
-        return 4096
+    """Allocation unit in bytes (exFAT SSD: 1 MiB, from statvfs f_frsize; Windows: cluster size
+    from GetDiskFreeSpaceW). Raises OSError when it cannot be read -- never guesses, because a
+    guessed 4 KiB on a 1 MiB-cluster drive under-counts the space a move needs by up to 256x."""
+    if sys.platform in ("win32", "cygwin"):
+        return _windows_cluster_bytes(mount)
+    st = os.statvfs(mount)
+    unit = int(st.f_frsize or st.f_bsize)
+    if unit <= 0:
+        raise OSError(f"{mount}: statvfs reported allocation unit {unit}")
+    return unit
 
 
-def fs_type_of(path: str, parts: Iterable[Partition] | None = None) -> str:
-    """Filesystem type of the volume holding `path` (longest mount-point prefix match),
-    lower-cased; "" if unknown. Used to decide whether macOS will add ._ sidecars (exFAT/FAT)."""
+def fs_type_of(path: str, parts: Iterable[Partition] | None = None,
+               platform: str | None = None) -> str:
+    """Filesystem type of the volume holding `path`, lower-cased; "" if unknown.
+    Symlinks are resolved first (a link into the SSD reports the SSD's type), then the longest
+    mount point that prefixes the path wins, ending at a separator; matching ignores case on
+    macOS and Windows. Used to decide whether macOS will add ._ sidecars (exFAT/FAT)."""
+    platform = platform or sys.platform
     parts = _live_parts() if parts is None else list(parts)
-    p = os.path.abspath(str(path))
+    fold = platform in ("darwin", "win32", "cygwin")
+    norm = (lambda s: s.casefold()) if fold else (lambda s: s)
+    p = norm(os.path.realpath(str(path)))
     best, fs = -1, ""
     for part in parts:
-        m = part.mountpoint.rstrip("/\\") or part.mountpoint
-        if p == m or p.startswith(m.rstrip("/\\") + os.sep) or m in ("/",):
+        m = norm(part.mountpoint.rstrip("/\\") or part.mountpoint)
+        if m in ("/",) or p == m or p.startswith(m.rstrip("/\\") + os.sep):
             if len(m) > best:
                 best, fs = len(m), part.fstype.lower()
     return fs
@@ -106,8 +134,13 @@ def list_external_drives(platform: str | None = None,
     for p in parts:
         if not is_external(p, platform):
             continue
-        total, _used, free = usage(p.mountpoint)
+        try:
+            total, _used, free = usage(p.mountpoint)
+            unit = int(alloc(p.mountpoint))
+        except OSError as e:                       # ejected mid-listing, or unreadable
+            logger.warning("skipping drive %s: %s", p.mountpoint, e)
+            continue
         out.append(Drive(label=_label(p.mountpoint), mount=p.mountpoint, fs_type=p.fstype,
                          total_bytes=int(total), free_bytes=int(free),
-                         alloc_unit_bytes=int(alloc(p.mountpoint))))
+                         alloc_unit_bytes=unit))
     return out

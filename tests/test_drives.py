@@ -1,5 +1,9 @@
 import json
+import logging
+import os
 from pathlib import Path
+
+import pytest
 
 from lab_storage import drives as dr
 
@@ -55,3 +59,68 @@ def test_windows_rule_ported_not_captured(monkeypatch):
     cd = dr.Partition("D:\\", "D:\\", "", "cdrom")
     assert dr.is_external(e, "win32") and not dr.is_external(c, "win32")
     assert not dr.is_external(cd, "win32")
+
+
+def test_a_drive_ejected_mid_listing_is_skipped_not_fatal(caplog):
+    parts = [dr.Partition("/dev/disk4s1", "/Volumes/FLIR SSD", "exfat", "rw,local"),
+             dr.Partition("/dev/disk5s1", "/Volumes/Gone", "exfat", "rw,local")]
+
+    def usage(mount):
+        if mount == "/Volumes/Gone":
+            raise FileNotFoundError(2, "No such file or directory", mount)
+        return _usage(mount)
+
+    with caplog.at_level(logging.WARNING, logger="lab_storage.drives"):
+        found = dr.list_external_drives("darwin", parts=parts, usage=usage,
+                                        alloc=lambda m: 1_048_576)
+    assert [d.mount for d in found] == ["/Volumes/FLIR SSD"]
+    assert "/Volumes/Gone" in caplog.text
+
+
+def test_a_drive_whose_allocation_unit_is_unreadable_is_skipped():
+    parts = [dr.Partition("/dev/disk4s1", "/Volumes/FLIR SSD", "exfat", "rw,local")]
+
+    def alloc(mount):
+        raise OSError("statvfs failed")
+
+    assert dr.list_external_drives("darwin", parts=parts, usage=_usage, alloc=alloc) == []
+
+
+def test_alloc_unit_raises_instead_of_guessing(monkeypatch):
+    def boom(path):
+        raise OSError(2, "gone", path)
+
+    monkeypatch.setattr(dr.os, "statvfs", boom, raising=False)
+    monkeypatch.setattr(dr.sys, "platform", "darwin")
+    with pytest.raises(OSError):
+        dr.alloc_unit("/Volumes/Gone")
+
+
+def test_fs_type_of_follows_symlinks(tmp_path):
+    vol = tmp_path / "vol"
+    vol.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(vol)
+    parts = [dr.Partition("d0", "/", "apfs", "rw"),
+             dr.Partition("d1", os.path.realpath(vol), "exfat", "rw")]
+    assert dr.fs_type_of(str(link / "HEATR-data" / "run1"), parts=parts) == "exfat"
+
+
+def test_fs_type_of_ignores_case_on_macos_and_windows():
+    parts = _mac_parts()
+    assert dr.fs_type_of("/volumes/flir ssd/x", parts=parts, platform="darwin") == "exfat"
+    assert dr.fs_type_of("/volumes/flir ssd/x", parts=parts, platform="linux") == "apfs"
+
+
+def test_macos_network_and_hidden_mounts_are_not_drives():
+    smb = dr.Partition("//matt@nas/share", "/Volumes/share", "smbfs", "rw,nodev,nosuid")
+    tm = dr.Partition("/dev/disk6s2", "/Volumes/.timemachine/abc", "apfs", "rw,local")
+    assert not dr.is_external(smb, "darwin")
+    assert not dr.is_external(tm, "darwin")
+
+
+def test_windows_remote_letter_is_not_a_drive(monkeypatch):
+    """Shape-only: not verified on a real Windows machine."""
+    monkeypatch.setenv("SystemDrive", "C:")
+    z = dr.Partition("Z:\\", "Z:\\", "NTFS", "rw,remote")
+    assert not dr.is_external(z, "win32")
