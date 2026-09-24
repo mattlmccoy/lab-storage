@@ -278,3 +278,16 @@ def test_start_never_silently_replaces_an_interrupted_job(live_worker):
     assert s.current().state == "interrupted" and s.current().items == ["a", "b"]
     j = s.start("move", ["c"], now=T1, discard_interrupted=True)
     assert j.items == ["c"]
+
+
+def test_a_stale_snapshot_never_marks_a_finished_job_interrupted(tmp_path):
+    p = tmp_path / "jobs.json"
+    owner = JobStore(p)
+    owner.start("move", ["a"], now=T0)
+    observer = JobStore(p)
+    stale = jb._load(observer.path)                 # read while the job was still running
+    owner.update(items_done=1, now=T1, persist=True)
+    owner.finish("done", now=T1)
+    j = observer._reclassify_if_orphaned(stale)
+    assert j.state == "done" and j.items_done == 1
+    assert JobStore(p).current().state == "done"

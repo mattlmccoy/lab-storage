@@ -59,9 +59,11 @@ def offload(key):
   while holding a transaction, and never take `lock(key)` inside one (transactions do not nest;
   a nested one fails at once with `CatalogError`).
 - On `ConflictError e`, show `e.diff` to the user, then call
-  `resolve_conflict(src, dst, keep=..., expected=e.expected)`.
+  `resolve_conflict(src, dst, keep=..., expected=e.expected, on_committed=record)` -- with the
+  same catalog callback, or `keep="destination"` leaves a stale local location in the catalog.
 - On `SourceNotRemoved e` (or a rerun refusing because of a `.lab-storage-deleting` leftover),
-  call `finish_source_removal(e.remaining, dst, key=key, on_committed=record)`.
+  call `finish_source_removal(e.remaining, dst, key=key, on_committed=record)` while holding the
+  tool's own `lock(key)` (it takes no lock of its own).
 
 ## Integration notes for tools
 - **Catalog:** a plain `Catalog(path)` is read-only; every change goes through

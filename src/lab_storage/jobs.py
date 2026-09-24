@@ -118,20 +118,24 @@ class JobStore:
 
     def _reclassify_if_orphaned(self, job: JobSnapshot | None) -> JobSnapshot | None:
         """A job recorded as running whose lock nobody holds lost its owner (crash): record it
-        as interrupted, folding in a cancel that was pending for it."""
+        as interrupted, folding in a cancel that was pending for it. The file is re-read UNDER
+        the lock -- the owner may have finished between the caller's read and now."""
         if job is None or job.state != "running":
             return job
         fd = self._try_own()
         if fd is None:
             return job                                    # a live owner holds it
         try:
+            job = _load(self.path)
+            if job is None or job.state != "running":
+                return job                                # it finished meanwhile
             job.state = "interrupted"
             job.cancel_requested = job.cancel_requested or self._cancel_for(job.job_id)
             atomic_write_json(self.path, job.as_dict())
             self._cancelpath.unlink(missing_ok=True)
+            return job
         finally:
             self._release(fd)
-        return job
 
     def _owned(self) -> JobSnapshot:
         if self._owner_fd is None:

@@ -36,14 +36,17 @@ def test_the_documented_adapter_pattern(tmp_path):
         return "protected: warm-start library" if key.startswith("fgm_calibrated") else None
 
     # 2. one offload: on_committed opens AND commits its own catalog transaction
-    def offload(key):
-        def record(res):
+    def record_for(key):
+        def record(res):                         # open AND commit the transaction here
             with Catalog.transaction(catalog_path) as c:
                 c.record_move(key, src_loc="local", dst_loc=drive_id, dst_label="SSD",
                               size_bytes=res.size_bytes, n_files=res.n_files,
                               content_hash=res.content_hash, now=NOW)
+        return record
+
+    def offload(key):
         return move_dataset(local / key, area / key, key=key, guard=protected, lock=key_lock,
-                            on_committed=record, cancel=jobs.cancel_requested)
+                            on_committed=record_for(key), cancel=jobs.cancel_requested)
 
     jobs.start("move", ["run1"], now=NOW)
     r = offload("run1")
@@ -58,5 +61,7 @@ def test_the_documented_adapter_pattern(tmp_path):
     with pytest.raises(ConflictError) as e:
         offload("run1")
     res = resolve_conflict(local / "run1", area / "run1", keep="source",
-                           expected=e.value.expected, key="run1")
+                           expected=e.value.expected, key="run1",
+                           on_committed=record_for("run1"))
     assert res.state == "moved" and (area / "run1" / "summary.json").read_text() == '{"edited": true}'
+    assert Catalog(catalog_path).get("run1").locations == [drive_id]
