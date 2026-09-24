@@ -66,15 +66,121 @@ def test_remove_tree_tolerates_files_vanishing_mid_walk(tmp_path, monkeypatch):
     assert not d.exists() and calls["n"] == 2
 
 
-def test_full_sync_accepts_a_file(tmp_path):
-    f = tmp_path / "f.bin"
-    f.write_bytes(b"x")
-    fs.full_sync(f)                       # must not raise on the local volume
-
-
 def test_casefold_collision_finds_a_name_differing_only_in_case(tmp_path):
     (tmp_path / "Run_A").mkdir()
     assert fs.casefold_collision(tmp_path, "run_a") == "Run_A"
     assert fs.casefold_collision(tmp_path, "Run_A") is None      # same name is not a collision
     assert fs.casefold_collision(tmp_path, "run_b") is None
     assert fs.casefold_collision(tmp_path / "missing", "x") is None
+
+
+import errno
+import stat
+import tempfile as _tempfile
+
+
+@pytest.mark.parametrize("name", ["Thumbs.db", "THUMBS.DB", "desktop.ini", "Desktop.INI"])
+def test_windows_explorer_files_are_junk_in_any_case(name):
+    assert fs.is_junk(name)
+
+
+def test_on_disk_bytes_rejects_a_nonpositive_unit():
+    with pytest.raises(ValueError):
+        fs.on_disk_bytes(10, 0)
+
+
+def test_space_needed_counts_directories_and_appledouble_sidecars():
+    mib = 1 << 20
+    sizes = [1] * 10                                     # 10 one-byte files
+    plain = fs.space_needed(sizes, n_dirs=2, alloc_unit=mib, appledouble=False)
+    assert plain == int((10 + 2) * mib * 1.05)           # files + one unit per directory
+    fat = fs.space_needed(sizes, n_dirs=2, alloc_unit=mib, appledouble=True)
+    assert fat == int((10 + 2 + (10 + 2)) * mib * 1.05)  # + a ._ sidecar per file and dir
+
+
+def test_atomic_write_json_keeps_the_existing_mode(tmp_path):
+    p = tmp_path / "shared.json"
+    p.write_text("{}", encoding="utf-8")
+    p.chmod(0o644)
+    fs.atomic_write_json(p, {"a": 1})
+    assert stat.S_IMODE(p.stat().st_mode) == 0o644
+
+
+def test_atomic_write_json_new_file_is_world_readable(tmp_path):
+    p = tmp_path / "new.json"
+    fs.atomic_write_json(p, {"a": 1})
+    assert stat.S_IMODE(p.stat().st_mode) & 0o044 == 0o044
+
+
+def test_atomic_write_json_temp_file_is_a_staging_name(tmp_path, monkeypatch):
+    seen = []
+    real = _tempfile.mkstemp
+
+    def spy(*a, **k):
+        fd, name = real(*a, **k)
+        seen.append(name)
+        return fd, name
+
+    monkeypatch.setattr(fs.tempfile, "mkstemp", spy)
+    fs.atomic_write_json(tmp_path / "x.json", {"a": 1}, durable=True)
+    assert seen and fs.is_staging(os.path.basename(seen[0]))
+
+
+def test_remove_tree_refuses_a_mount_point_and_dot_paths(tmp_path, monkeypatch):
+    d = tmp_path / "vol"
+    d.mkdir()
+    monkeypatch.setattr(fs.os.path, "ismount", lambda p: str(p) == str(d))
+    with pytest.raises(ValueError):
+        fs.remove_tree(d)
+    with pytest.raises(ValueError):
+        fs.remove_tree(Path("."))
+    assert d.exists()
+
+
+def test_remove_tree_missing_path(tmp_path):
+    (tmp_path / "._gone").write_bytes(b"ad")
+    fs.remove_tree(tmp_path / "gone")                       # missing_ok default: no-op
+    assert (tmp_path / "._gone").exists()                   # stray sibling NOT touched
+    with pytest.raises(FileNotFoundError):
+        fs.remove_tree(tmp_path / "gone", missing_ok=False)
+
+
+def test_remove_tree_persistent_failure_raises_with_the_cause(tmp_path, monkeypatch):
+    d = tmp_path / "run1"
+    d.mkdir()
+
+    def always(path, *a, **k):
+        raise FileNotFoundError(2, "No such file or directory", str(d / "._x"))
+
+    monkeypatch.setattr(fs.shutil, "rmtree", always)
+    monkeypatch.setattr(fs.time, "sleep", lambda s: None)
+    with pytest.raises(OSError) as e:
+        fs.remove_tree(d)
+    assert e.value.errno == errno.ENOTEMPTY
+    assert isinstance(e.value.__cause__, FileNotFoundError)
+
+
+def test_remove_tree_passes_permission_errors_through(tmp_path, monkeypatch):
+    d = tmp_path / "run1"
+    d.mkdir()
+
+    def denied(path, *a, **k):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(fs.shutil, "rmtree", denied)
+    with pytest.raises(PermissionError):
+        fs.remove_tree(d)
+
+
+def test_flush_paths_accepts_files_and_directories_and_reports_strength(tmp_path):
+    f = tmp_path / "sub" / "f.bin"
+    f.parent.mkdir()
+    f.write_bytes(b"x")
+    strong = fs.flush_paths([f, f.parent])
+    assert isinstance(strong, bool)
+    assert fs.flush_paths([]) is False
+
+
+def test_is_read_only_raises_for_a_missing_path(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fs.is_read_only(tmp_path / "missing")
