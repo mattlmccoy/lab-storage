@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 
 import pytest
 
@@ -10,6 +11,11 @@ T0, T1 = "2026-09-23T20:00:00+00:00", "2026-09-23T21:00:00+00:00"
 
 def _rec(c, key, locs, h="x", now=T0):
     return c.record(key, locations=locs, size_bytes=1, n_files=1, content_hash=h, now=now)
+
+
+def _w(tmp_path):
+    """Writable without the lock: unit tests of the in-memory logic only."""
+    return Catalog(tmp_path / "c.json", _writable=True)
 
 
 def test_record_and_reload_round_trip(tmp_path):
@@ -24,9 +30,15 @@ def test_record_and_reload_round_trip(tmp_path):
 
 def test_a_catalog_opened_outside_a_transaction_is_read_only(tmp_path):
     c = Catalog(tmp_path / "c.json")
-    _rec(c, "k", ["local"])
-    with pytest.raises(CatalogError, match="transaction"):
-        c.save()
+    for call in (lambda: _rec(c, "k", ["local"]),
+                 lambda: c.record_move("k", src_loc="local", dst_loc="d", size_bytes=1,
+                                       n_files=1, content_hash="h", now=T0),
+                 lambda: c.note_drive("d", label="x", mount="/m", now=T0),
+                 lambda: c.rekey_drive("a", "b"),
+                 lambda: c.forget("k"),
+                 c.save):
+        with pytest.raises(CatalogError, match="transaction"):
+            call()
 
 
 def test_two_writers_never_lose_each_others_updates(tmp_path):
@@ -64,7 +76,7 @@ def test_a_failed_transaction_writes_nothing(tmp_path):
 
 
 def test_keys_are_case_and_normalization_insensitive(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     _rec(c, "Runs/A", ["local"])
     assert c.get("runs/a").key == "Runs/A"
     _rec(c, "runs/café", ["local"], h="y")                     # NFC, as APFS keeps it
@@ -72,7 +84,7 @@ def test_keys_are_case_and_normalization_insensitive(tmp_path):
 
 
 def test_record_refuses_an_existing_key_even_in_another_spelling(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     _rec(c, "Run1", ["local"])
     with pytest.raises(CatalogError):
         _rec(c, "run1", ["drv-1"])
@@ -82,7 +94,7 @@ def test_record_refuses_an_existing_key_even_in_another_spelling(tmp_path):
 
 
 def test_record_move_keeps_every_other_location(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     _rec(c, "k", ["drv-A", "local"])
     e = c.record_move("k", src_loc="local", dst_loc="drv-B", dst_label="SSD B",
                       size_bytes=2, n_files=1, content_hash="new", now=T1)
@@ -91,14 +103,14 @@ def test_record_move_keeps_every_other_location(tmp_path):
 
 
 def test_record_move_registers_a_dataset_seen_for_the_first_time(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     e = c.record_move("k", src_loc="local", dst_loc="drv-1", size_bytes=1, n_files=1,
                       content_hash="h", now=T0)
     assert e.locations == ["drv-1"]
 
 
 def test_record_move_refuses_a_case_only_spelling_clash(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     _rec(c, "Run1", ["local"])
     with pytest.raises(CatalogError):
         c.record_move("run1", src_loc="local", dst_loc="drv-1", size_bytes=1, n_files=1,
@@ -106,7 +118,7 @@ def test_record_move_refuses_a_case_only_spelling_clash(tmp_path):
 
 
 def test_locations_can_hold_both_copies(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     _rec(c, "k", ["local"])
     c.add_location("k", "drv-1", label="FLIR SSD", now=T1)
     assert c.get("k").locations == ["local", "drv-1"]
@@ -115,7 +127,7 @@ def test_locations_can_hold_both_copies(tmp_path):
 
 
 def test_location_changes_on_a_missing_key_or_the_last_location_are_refused(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     with pytest.raises(CatalogError):
         c.add_location("missing", "drv-1", now=T0)
     with pytest.raises(CatalogError):
@@ -127,7 +139,7 @@ def test_location_changes_on_a_missing_key_or_the_last_location_are_refused(tmp_
 
 
 def test_rekey_drive_moves_legacy_identity_to_the_marker_id(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     c.note_drive("uuid:C4C4", label="FLIR SSD", mount="/Volumes/FLIR SSD", now=T0)
     c.record("k", locations=["uuid:C4C4"], drive_labels={"uuid:C4C4": "FLIR SSD"},
              size_bytes=1, n_files=1, content_hash="x", now=T0)
@@ -137,14 +149,14 @@ def test_rekey_drive_moves_legacy_identity_to_the_marker_id(tmp_path):
 
 
 def test_rekey_never_duplicates_a_location(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     _rec(c, "k", ["uuid:C4C4", "drv-1"])
     c.rekey_drive("uuid:C4C4", "drv-1")
     assert c.get("k").locations == ["drv-1"]
 
 
 def test_rekey_keeps_the_most_recently_seen_drive_note(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     c.note_drive("uuid:C4C4", label="OLD", mount="/Volumes/OLD", now="2026-01-01T00:00:00+00:00")
     c.note_drive("drv-1", label="FLIR SSD", mount="/Volumes/FLIR SSD", now=T1)
     c.rekey_drive("uuid:C4C4", "drv-1")
@@ -152,7 +164,7 @@ def test_rekey_keeps_the_most_recently_seen_drive_note(tmp_path):
 
 
 def test_on_drive_distinguishes_unknown_from_empty(tmp_path):
-    c = Catalog(tmp_path / "c.json")
+    c = _w(tmp_path)
     c.note_drive("drv-1", label="FLIR SSD", mount="/Volumes/FLIR SSD", now=T0)
     c.note_drive("drv-2", label="Empty", mount="/Volumes/Empty", now=T0)
     _rec(c, "a", ["drv-1"])
@@ -190,3 +202,20 @@ def test_save_is_durable(tmp_path, monkeypatch):
     with Catalog.transaction(tmp_path / "c.json") as c:
         _rec(c, "k", ["local"])
     assert seen.get("durable") is True           # written just before a source is deleted
+
+
+def test_an_error_inside_the_transaction_is_not_relabelled(tmp_path):
+    from lab_storage.identity import MarkerError
+    with pytest.raises(MarkerError):
+        with Catalog.transaction(tmp_path / "c.json"):
+            raise MarkerError("raised by the caller, e.g. ensure_marker")
+
+
+def test_a_nested_transaction_fails_fast_with_a_clear_message(tmp_path):
+    p = tmp_path / "c.json"
+    t0 = time.monotonic()
+    with Catalog.transaction(p):
+        with pytest.raises(CatalogError, match="not reentrant"):
+            with Catalog.transaction(p, timeout=5.0):
+                pass
+    assert time.monotonic() - t0 < 1.0

@@ -7,6 +7,7 @@ save. A Catalog opened directly is read-only (review I1: two writers lost an upd
 from __future__ import annotations
 
 import json
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -16,6 +17,7 @@ from .fsutil import atomic_write_json
 from .hashing import nfc
 
 SCHEMA = 1
+_held = threading.local()        # catalog locks held by this thread (transactions don't nest)
 
 
 class CatalogError(RuntimeError):
@@ -63,25 +65,43 @@ class Catalog:
             except (TypeError, ValueError, AttributeError) as e:
                 raise CatalogError(f"{self.path}: malformed entry ({e}); not overwriting it") from e
 
+    def _require_writable(self) -> None:
+        if not self._writable:
+            raise CatalogError("open the catalog with Catalog.transaction(path) to change it")
+
     @classmethod
     @contextmanager
     def transaction(cls, path: Path, *, timeout: float = 10.0) -> Iterator["Catalog"]:
         """Locked read-modify-write. Saves durably on normal exit; writes nothing if the body
-        raises. The lock file sits next to the catalog and is never deleted."""
+        raises. NOT reentrant: a nested transaction on the same catalog in the same thread
+        fails immediately. The lock file sits next to the catalog and is never deleted."""
         from .identity import MarkerError, _locked
         path = Path(path)
         lock = path.with_name(path.name + ".lock")
+        held = getattr(_held, "paths", None)
+        if held is None:
+            held = _held.paths = set()
+        key = str(lock.resolve())
+        if key in held:
+            raise CatalogError(f"{path}: catalog transactions are not reentrant; this thread "
+                               "already holds this catalog's transaction")
+        ctx = _locked(lock, timeout)
         try:
-            with _locked(lock, timeout):
-                c = cls(path, _writable=True)
-                yield c
-                c.save()
+            ctx.__enter__()
         except MarkerError as e:
-            raise CatalogError(f"{path}: {e}") from e
+            raise CatalogError(f"{path}: timed out after {timeout}s waiting for the catalog "
+                               "lock (another writer holds it)") from e
+        held.add(key)
+        try:
+            c = cls(path, _writable=True)
+            yield c
+            c.save()
+        finally:
+            held.discard(key)
+            ctx.__exit__(None, None, None)
 
     def save(self) -> None:
-        if not self._writable:
-            raise CatalogError("open the catalog with Catalog.transaction(path) to change it")
+        self._require_writable()
         atomic_write_json(self.path, {
             "schema": SCHEMA,
             "entries": [asdict(e) for e in sorted(self._entries.values(), key=lambda e: e.key)],
@@ -105,6 +125,7 @@ class Catalog:
     def record(self, key: str, *, locations: list, drive_labels: dict | None = None,
                size_bytes: int, n_files: int, content_hash: str, now: str) -> Entry:
         """First registration only. Raises if the key (in any spelling) is already present."""
+        self._require_writable()
         if _k(key) in self._entries:
             raise CatalogError(f"{key!r} is already in the catalog as "
                                f"{self._entries[_k(key)].key!r}; use record_move/add_location")
@@ -118,6 +139,7 @@ class Catalog:
                     size_bytes: int, n_files: int, content_hash: str, now: str) -> Entry:
         """A completed move: drop src_loc, add dst_loc, keep every other location (an offline
         drive's copy stays listed). Registers the dataset if the catalog has not seen it."""
+        self._require_writable()
         if _k(key) not in self._entries:
             return self.record(key, locations=[dst_loc],
                                drive_labels={dst_loc: dst_label} if dst_label else None,
@@ -133,6 +155,7 @@ class Catalog:
         return e
 
     def add_location(self, key: str, loc: str, *, label: str | None = None, now: str) -> None:
+        self._require_writable()
         e = self._existing(key)
         if loc not in e.locations:
             e.locations.append(loc)
@@ -141,6 +164,7 @@ class Catalog:
         e.last_seen_at = now
 
     def remove_location(self, key: str, loc: str, *, now: str) -> None:
+        self._require_writable()
         e = self._existing(key)
         remaining = [x for x in e.locations if x != loc]
         if not remaining:
@@ -151,15 +175,18 @@ class Catalog:
         e.last_seen_at = now
 
     def forget(self, key: str) -> None:
+        self._require_writable()
         self._entries.pop(_k(key), None)
 
     def note_drive(self, drive_key: str, *, label: str, mount: str, now: str) -> None:
+        self._require_writable()
         self._drives[drive_key] = {"label": label, "last_mount": mount, "last_seen_at": now}
 
     def drives(self) -> dict:
         return dict(self._drives)
 
     def rekey_drive(self, old: str, new: str) -> None:
+        self._require_writable()
         if old in self._drives:
             moved = self._drives.pop(old)
             kept = self._drives.get(new)
