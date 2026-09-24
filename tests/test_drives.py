@@ -124,3 +124,12 @@ def test_windows_remote_letter_is_not_a_drive(monkeypatch):
     monkeypatch.setenv("SystemDrive", "C:")
     z = dr.Partition("Z:\\", "Z:\\", "NTFS", "rw,remote")
     assert not dr.is_external(z, "win32")
+
+
+def test_cygwin_reads_the_allocation_unit_from_statvfs(monkeypatch):
+    class St:
+        f_frsize, f_bsize = 131072, 131072
+
+    monkeypatch.setattr(dr.sys, "platform", "cygwin")
+    monkeypatch.setattr(dr.os, "statvfs", lambda path: St(), raising=False)
+    assert dr.alloc_unit("/cygdrive/e") == 131072

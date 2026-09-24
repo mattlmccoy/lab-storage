@@ -86,7 +86,7 @@ def alloc_unit(mount: str) -> int:
     """Allocation unit in bytes (exFAT SSD: 1 MiB, from statvfs f_frsize; Windows: cluster size
     from GetDiskFreeSpaceW). Raises OSError when it cannot be read -- never guesses, because a
     guessed 4 KiB on a 1 MiB-cluster drive under-counts the space a move needs by up to 256x."""
-    if sys.platform in ("win32", "cygwin"):
+    if sys.platform == "win32":
         return _windows_cluster_bytes(mount)
     st = os.statvfs(mount)
     unit = int(st.f_frsize or st.f_bsize)
