@@ -173,8 +173,23 @@ def atomic_write_json(path: Path, data: Any, *, durable: bool = False) -> None:
         raise
 
 
+def _rmtree_tolerant(path: Path) -> None:
+    """shutil.rmtree that skips entries already gone (exFAT drops ._<name> together with <name>)
+    instead of aborting the walk; every other error propagates."""
+    def handler(func, p, exc):
+        err = exc if isinstance(exc, BaseException) else exc[1]
+        if isinstance(err, FileNotFoundError):
+            return
+        raise err
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=handler)
+    else:
+        shutil.rmtree(path, onerror=handler)
+
+
 def remove_tree(path: Path, retries: int = 5, *, missing_ok: bool = True) -> None:
-    """Delete a directory tree, tolerating exFAT ENOENT races, then remove the sibling
+    """Delete a directory tree, skipping entries that vanish mid-walk (exFAT drops ._<name> with
+    <name>), then remove the sibling
     "._<name>" AppleDouble file. Refuses mount points and empty/"."/".." names. A missing path
     is a no-op (missing_ok) and then leaves any stray sibling alone."""
     path = Path(path)
@@ -187,7 +202,7 @@ def remove_tree(path: Path, retries: int = 5, *, missing_ok: bool = True) -> Non
     last: OSError | None = None
     for attempt in range(retries):
         try:
-            shutil.rmtree(path)
+            _rmtree_tolerant(path)
             break
         except FileNotFoundError as e:
             last = e

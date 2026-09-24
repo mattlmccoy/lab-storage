@@ -209,3 +209,23 @@ def test_is_read_only_raises_for_a_missing_path(tmp_path):
 
 def test_the_deleting_suffix_is_staging_not_a_dataset():
     assert fs.is_staging("run1" + fs.DELETING_SUFFIX) and not fs.listable("run1.lab-storage-deleting")
+
+
+def test_remove_tree_survives_any_number_of_vanishing_sidecars(tmp_path, monkeypatch):
+    """exFAT under macOS deletes ._<name> together with <name>, so rmtree finds sidecars it
+    listed already gone. Measured on the FLIR SSD: 5 folders exhausted the old retry loop."""
+    d = tmp_path / "run"
+    for i in range(12):
+        (d / f"sub{i}").mkdir(parents=True)
+        (d / f"sub{i}" / "f.bin").write_bytes(b"x")
+        (d / f"sub{i}" / "._f.bin").write_bytes(b"ad")
+    real_unlink = os.unlink
+
+    def vanished_sidecar(path, *a, **k):
+        real_unlink(path, *a, **k)
+        if os.path.basename(str(path)).startswith("._"):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+
+    monkeypatch.setattr(os, "unlink", vanished_sidecar)
+    fs.remove_tree(d)
+    assert not d.exists()
