@@ -205,14 +205,18 @@ class SourceChanged(RuntimeError):
 
 
 class SourceNotRemoved(RuntimeError):
-    """The move IS committed (destination verified, durable, recorded), but the source could not
-    be fully removed. `result` is the committed MoveResult; `remaining` is the source, already
-    renamed to <name>.lab-storage-deleting. Finish with finish_source_removal(remaining, dst)."""
+    """The copy is verified and durable, but the source is left over at `remaining`
+    (<name>.lab-storage-deleting). `committed` says whether on_committed ran. Either way, finish
+    with finish_source_removal(remaining, dst, on_committed=...): it records the move (idempotent)
+    and then deletes the leftover only if every file in it is identical on the destination."""
 
-    def __init__(self, result: "MoveResult", remaining: Path, cause: BaseException):
-        self.result, self.remaining = result, Path(remaining)
-        super().__init__(f"{result.key}: moved and recorded, but {self.remaining} could not be "
-                         f"removed ({cause}); finish with finish_source_removal()")
+    def __init__(self, result: "MoveResult", remaining: Path, cause: BaseException, *,
+                 committed: bool = True):
+        self.result, self.remaining, self.committed = result, Path(remaining), committed
+        state = ("moved and recorded" if committed else
+                 "NOT recorded, and the source could not be put back")
+        super().__init__(f"{result.key}: {state}; the source is at {self.remaining} ({cause}). "
+                         "Finish with finish_source_removal(remaining, dst, on_committed=...)")
 
 
 # Only macOS has a stronger flush than fsync (F_FULLFSYNC); elsewhere fsync + os.sync is the
@@ -321,12 +325,16 @@ def _prune_partial(partial: Path, src: Path) -> None:
 
 
 def _require_real_folder(src: Path, key: str) -> None:
-    if src.is_symlink() or not src.is_dir():
-        raise Refused(f"{key}: source {src} is missing or not a folder (drive unplugged?)")
     doomed = src.with_name(src.name + fsutil.DELETING_SUFFIX)
     if doomed.exists():
-        raise Refused(f"{key}: {doomed.name} is left from an earlier move whose source removal "
-                      "did not finish; run finish_source_removal() on it first")
+        raise Refused(f"{key}: {doomed} is left from an earlier move interrupted after its copy "
+                      "was verified; finish it with finish_source_removal(remaining, dst, "
+                      "on_committed=...), which records the move before deleting")
+    if src.is_symlink() or not src.is_dir():
+        raise Refused(f"{key}: source {src} is missing or not a folder (drive unplugged?)")
+    if os.path.ismount(src) or not os.access(src.parent, os.W_OK):
+        raise Refused(f"{key}: source {src} cannot be removed after the copy (it is a mount "
+                      "point or its parent folder is not writable); refusing before copying")
 
 
 def _name_clashes(src: Path) -> list[str]:
@@ -367,8 +375,11 @@ def _commit_then_remove_source(src: Path, dst: Path, before: tuple, res: "MoveRe
                                 "kept and nothing was recorded. Stop the writer and retry.")
         if on_committed:
             on_committed(res)
-    except BaseException:
-        os.replace(doomed, src)
+    except BaseException as original:
+        try:
+            os.replace(doomed, src)
+        except OSError as e:                     # e.g. the tool recreated a non-empty src
+            raise SourceNotRemoved(res, doomed, e, committed=False) from original
         raise
     try:
         fsutil.remove_tree(doomed)
@@ -377,17 +388,25 @@ def _commit_then_remove_source(src: Path, dst: Path, before: tuple, res: "MoveRe
     return res
 
 
-def finish_source_removal(remaining: Path, dst: Path) -> None:
-    """Delete what is left of a source whose move is already committed -- only if every
-    remaining file is byte-identical in dst (read from the device). Otherwise Refused."""
+def finish_source_removal(remaining: Path, dst: Path, *, key: str | None = None,
+                          on_committed: Callable[["MoveResult"], None] | None = None) -> None:
+    """Finish a move whose source removal did not complete (see SourceNotRemoved), including
+    one interrupted BEFORE its commit. Deletes the leftover only if every file in it is
+    byte-identical in dst (read from the device); first calls on_committed with an
+    already_present result so the move is recorded (recording twice is harmless)."""
     remaining, dst = Path(remaining), Path(dst)
     if not remaining.exists():
         return
+    key = key or remaining.name.removesuffix(fsutil.DELETING_SUFFIX)
     a, b = hashing.tree_hash(remaining), hashing.tree_hash(dst, nocache=True)
     extra = sorted(r for r, v in a.files.items() if b.files.get(r) != v)
     if extra:
         raise Refused(f"{remaining} holds files not identical in {dst}: {extra[:10]}; "
                       "not deleting")
+    res = MoveResult("already_present", key, b.hexdigest, b.n_files, b.size_bytes)
+    res.device_flushed = _require_durable(dst, key)
+    if on_committed:
+        on_committed(res)
     fsutil.remove_tree(remaining)
 
 

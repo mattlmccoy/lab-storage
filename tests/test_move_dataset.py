@@ -408,3 +408,48 @@ def test_a_missing_source_with_an_existing_destination_is_refused(tmp_path):
     with pytest.raises(tr.Refused, match="missing|not a folder"):
         tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
     assert (dst / "a").read_bytes() == b"1"
+
+
+def test_finish_source_removal_records_the_move_before_deleting(tmp_path):
+    left = tmp_path / "l" / ("run1" + tr.fsutil.DELETING_SUFFIX)
+    dst = tmp_path / "d" / "run1"
+    _tree(left, {"a": b"1"})
+    _tree(dst, {"a": b"1"})
+    seen = []
+    tr.finish_source_removal(left, dst, key="run1",
+                             on_committed=lambda r: seen.append((r.state, r.key, left.exists())))
+    assert seen == [("already_present", "run1", True)] and not left.exists()
+
+
+def test_a_crash_before_the_commit_points_the_rerun_at_the_leftover(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src.with_name("run1" + tr.fsutil.DELETING_SUFFIX), {"a": b"1"})   # renamed, then crash
+    _tree(dst, {"a": b"1"})
+    with pytest.raises(tr.Refused, match="lab-storage-deleting"):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+
+
+def test_a_failed_rename_back_is_reported_not_hidden(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+
+    def commit(res):
+        _tree(src, {"new.bin": b"the tool recreated its folder"})
+        raise RuntimeError("catalog write failed")
+
+    with pytest.raises(tr.SourceNotRemoved) as e:
+        tr.move_dataset(src, dst, on_committed=commit, free_bytes=1 << 30, appledouble=False)
+    assert e.value.committed is False and e.value.remaining.exists()
+    assert isinstance(e.value.__cause__, RuntimeError) and (src / "new.bin").exists()
+
+
+def test_a_source_that_cannot_be_removed_is_refused_before_copying(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    src.parent.chmod(0o555)
+    try:
+        with pytest.raises(tr.Refused, match="cannot be removed"):
+            tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+        assert not dst.exists() and not dst.with_name("run1.partial").exists()
+    finally:
+        src.parent.chmod(0o755)
