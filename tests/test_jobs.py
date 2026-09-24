@@ -253,3 +253,28 @@ def test_a_jobs_file_reached_through_a_symlink_shares_the_lock(tmp_path):
     assert other.current().state == "running"
     with pytest.raises(JobBusy):
         other.start("move", ["y"], now=T1)
+
+
+def test_a_first_job_creates_the_jobs_folder(tmp_path):
+    s = JobStore(tmp_path / "state" / "jobs.json")
+    s.start("move", ["a"], now=T0)
+    assert s.current().state == "running"
+
+
+def test_an_observer_sees_a_crashed_owner_as_interrupted_without_reopening(live_worker):
+    path, proc = live_worker
+    observer = JobStore(path)
+    assert observer.current().state == "running"
+    _kill(proc)
+    assert observer.current().state == "interrupted"
+
+
+def test_start_never_silently_replaces_an_interrupted_job(live_worker):
+    path, proc = live_worker
+    _kill(proc)
+    s = JobStore(path)
+    with pytest.raises(JobError, match="resume"):
+        s.start("move", ["c"], now=T1)
+    assert s.current().state == "interrupted" and s.current().items == ["a", "b"]
+    j = s.start("move", ["c"], now=T1, discard_interrupted=True)
+    assert j.items == ["c"]

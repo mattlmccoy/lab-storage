@@ -47,7 +47,7 @@ def test_linux_rule_ported_not_captured():
 def test_fs_type_of_uses_the_longest_mount_prefix():
     parts = _mac_parts()
     assert dr.fs_type_of("/Volumes/FLIR SSD/HEATR-data/outputs_eqs", parts=parts) == "exfat"
-    assert dr.fs_type_of("/Users/mattmccoy/lab-storage", parts=parts) == "apfs"
+    assert dr.fs_type_of("/Users/someone/lab-storage", parts=parts) == "apfs"
     assert dr.fs_type_of("/Volumes/FLIR SSDX/x", parts=parts) == "apfs"   # prefix must end at a separator
 
 
@@ -133,3 +133,12 @@ def test_cygwin_reads_the_allocation_unit_from_statvfs(monkeypatch):
     monkeypatch.setattr(dr.sys, "platform", "cygwin")
     monkeypatch.setattr(dr.os, "statvfs", lambda path: St(), raising=False)
     assert dr.alloc_unit("/cygdrive/e") == 131072
+
+
+def test_injection_parameters_are_keyword_only():
+    import inspect
+    for fn, names in ((dr.list_external_drives, ("parts", "usage", "alloc")),
+                      (dr.fs_type_of, ("parts", "platform"))):
+        params = inspect.signature(fn).parameters
+        for n in names:
+            assert params[n].kind is inspect.Parameter.KEYWORD_ONLY, (fn.__name__, n)

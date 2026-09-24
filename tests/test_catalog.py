@@ -219,3 +219,10 @@ def test_a_nested_transaction_fails_fast_with_a_clear_message(tmp_path):
             with Catalog.transaction(p, timeout=5.0):
                 pass
     assert time.monotonic() - t0 < 1.0
+
+
+def test_a_first_transaction_creates_the_catalog_folder(tmp_path):
+    p = tmp_path / "state" / "heatr" / "catalog.json"
+    with Catalog.transaction(p) as c:
+        _rec(c, "k", ["drv-1"])
+    assert Catalog(p).get("k") is not None

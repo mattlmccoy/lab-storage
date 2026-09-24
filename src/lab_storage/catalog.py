@@ -77,6 +77,7 @@ class Catalog:
         fails immediately. The lock file sits next to the catalog and is never deleted."""
         from .identity import MarkerError, _locked
         path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)     # first run: create the state folder
         lock = path.with_name(path.name + ".lock")
         held = getattr(_held, "paths", None)
         if held is None:

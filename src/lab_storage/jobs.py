@@ -84,21 +84,11 @@ class JobStore:
         self._cancelpath = self.path.with_name(self.path.name + ".cancel")
         self._lock = threading.Lock()
         self._owner_fd: int | None = None
-        self._job = _load(self.path)
-        if self._job is not None and self._job.state == "running":
-            fd = self._try_own()
-            if fd is not None:                 # nobody holds it: the owner is gone
-                try:
-                    self._job.state = "interrupted"
-                    self._job.cancel_requested = (self._job.cancel_requested
-                                                  or self._cancel_for(self._job.job_id))
-                    atomic_write_json(self.path, self._job.as_dict())
-                    self._cancelpath.unlink(missing_ok=True)
-                finally:
-                    self._release(fd)
+        self._job = self._reclassify_if_orphaned(_load(self.path))
 
     # -- ownership -------------------------------------------------------------------
     def _try_own(self) -> int | None:
+        self._lockpath.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self._lockpath, os.O_CREAT | os.O_RDWR, 0o644)
         try:
             got = _try_lock(fd)
@@ -126,6 +116,23 @@ class JobStore:
         finally:
             os.close(fd)
 
+    def _reclassify_if_orphaned(self, job: JobSnapshot | None) -> JobSnapshot | None:
+        """A job recorded as running whose lock nobody holds lost its owner (crash): record it
+        as interrupted, folding in a cancel that was pending for it."""
+        if job is None or job.state != "running":
+            return job
+        fd = self._try_own()
+        if fd is None:
+            return job                                    # a live owner holds it
+        try:
+            job.state = "interrupted"
+            job.cancel_requested = job.cancel_requested or self._cancel_for(job.job_id)
+            atomic_write_json(self.path, job.as_dict())
+            self._cancelpath.unlink(missing_ok=True)
+        finally:
+            self._release(fd)
+        return job
+
     def _owned(self) -> JobSnapshot:
         if self._owner_fd is None:
             live = _load(self.path)
@@ -139,7 +146,7 @@ class JobStore:
     def current(self) -> JobSnapshot | None:
         with self._lock:
             if self._owner_fd is None:
-                self._job = _load(self.path)   # observers always see the file
+                self._job = self._reclassify_if_orphaned(_load(self.path))   # observers always see the file
             return copy.deepcopy(self._job)
 
     def cancel_requested(self) -> bool:
@@ -165,8 +172,13 @@ class JobStore:
         self._owner_fd, self._job = fd, job
         return copy.deepcopy(job)
 
-    def start(self, mode: str, items: list, *, now: str) -> JobSnapshot:
+    def start(self, mode: str, items: list, *, now: str,
+              discard_interrupted: bool = False) -> JobSnapshot:
         with self._lock:
+            old = self._job if self._owner_fd is not None else _load(self.path)
+            if old is not None and old.state == "interrupted" and not discard_interrupted:
+                raise JobError(f"job {old.job_id} was interrupted; resume() it, or start(..., "
+                               "discard_interrupted=True) to replace it")
             job = JobSnapshot(job_id=uuid.uuid4().hex[:12], state="running", mode=mode,
                               items=list(items), items_total=len(items),
                               started_at=now, updated_at=now)

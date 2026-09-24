@@ -95,7 +95,7 @@ def alloc_unit(mount: str) -> int:
     return unit
 
 
-def fs_type_of(path: str, parts: Iterable[Partition] | None = None,
+def fs_type_of(path: str, *, parts: Iterable[Partition] | None = None,
                platform: str | None = None) -> str:
     """Filesystem type of the volume holding `path`, lower-cased; "" if unknown.
     Symlinks are resolved first (a link into the SSD reports the SSD's type), then the longest
@@ -122,7 +122,7 @@ def _label(mount: str) -> str:
     return PureWindowsPath(mount).drive or mount
 
 
-def list_external_drives(platform: str | None = None,
+def list_external_drives(platform: str | None = None, *,
                          parts: Iterable[Partition] | None = None,
                          usage: Callable[[str], tuple[int, int, int]] | None = None,
                          alloc: Callable[[str], int] | None = None) -> list[Drive]:
