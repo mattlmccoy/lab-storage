@@ -103,3 +103,15 @@ def test_tree_hash_records_no_cache_mode(tmp_path):
     _tree(tmp_path, {"x": b"1"})
     assert hs.tree_hash(tmp_path, nocache=True).bypassed is True
     assert hs.tree_hash(tmp_path).bypassed is False
+
+
+def test_evict_keeps_the_content_and_reports_whether_it_ran(tmp_path):
+    p = tmp_path / "f"
+    p.write_bytes(b"abc" * 1000)
+    before = hs.hash_file(p)[0]
+    ran = hs.evict(p)
+    assert hs.hash_file(p, nocache=True)[0] == before
+    if sys.platform == "darwin" or hasattr(os, "posix_fadvise"):
+        assert ran is True
+    (tmp_path / "empty").write_bytes(b"")
+    hs.evict(tmp_path / "empty")                     # zero-length: no mmap, no error

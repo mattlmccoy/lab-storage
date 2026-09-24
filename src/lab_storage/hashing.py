@@ -74,6 +74,50 @@ def _open_nocache(path: Path) -> tuple[int, bool]:
     return fd, False
 
 
+_MS_INVALIDATE = 0x0002      # macOS <sys/mman.h>
+_PROT_READ, _MAP_SHARED = 0x01, 0x0001
+
+
+def evict(path: Path) -> bool:
+    """Drop the OS page cache for `path`, so the next no-cache read comes from the device.
+    macOS: mmap + msync(MS_INVALIDATE) + munmap (F_NOCACHE alone does not evict pages already
+    cached -- measured). Linux: posix_fadvise(DONTNEED) (clean pages only; flush first).
+    Returns True when an eviction ran, False where the platform offers none (Windows)."""
+    size = os.path.getsize(path)
+    if sys.platform == "darwin":
+        if size == 0:
+            return True
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int64]
+        libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            addr = libc.mmap(None, size, _PROT_READ, _MAP_SHARED, fd, 0)
+            if addr is None or addr == ctypes.c_void_p(-1).value:
+                raise OSError(ctypes.get_errno(), f"mmap failed for {path}")
+            try:
+                if libc.msync(addr, size, _MS_INVALIDATE) != 0:
+                    raise OSError(ctypes.get_errno(), f"msync(MS_INVALIDATE) failed for {path}")
+            finally:
+                libc.munmap(addr, size)
+        finally:
+            os.close(fd)
+        return True
+    if hasattr(os, "posix_fadvise"):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+        return True
+    return False
+
+
 def _hash_path(path: Path, nocache: bool) -> tuple[str, bool, int]:
     h = hashlib.sha256()
     if nocache:

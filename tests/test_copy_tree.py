@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import sys
@@ -156,3 +157,62 @@ def test_progress_reports_bytes(tmp_path):
     ticks = []
     tr.copy_tree(src, dst, on_progress=lambda done, total: ticks.append((done, total)))
     assert ticks[-1] == (30, 30)
+
+
+def test_skipped_files_are_flushed_evicted_and_reverified(tmp_path, monkeypatch):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _tree(src, {"a": b"1" * 100, "b": b"2" * 100})
+    tr.copy_tree(src, dst)
+    flushed, events = [], []
+    real_flush, real_evict, real_hash = tr.fsutil.flush_paths, tr.hashing.evict, tr.hashing.hash_file
+    monkeypatch.setattr(tr.fsutil, "flush_paths", lambda ps: (flushed.extend(ps), real_flush(ps))[1])
+    monkeypatch.setattr(tr.hashing, "evict",
+                        lambda p: (events.append(("evict", tr.Path(p))), real_evict(p))[1])
+
+    def spy_hash(p, *, nocache=False):
+        if nocache:
+            events.append(("verify", tr.Path(p)))
+        return real_hash(p, nocache=nocache)
+
+    monkeypatch.setattr(tr.hashing, "hash_file", spy_hash)
+    r = tr.copy_tree(src, dst)
+    assert r.files_skipped == 2 and r.verified
+    for name in ("a", "b"):
+        assert dst / name in flushed                               # skipped files are flushed
+        last_verify = max(i for i, e in enumerate(events) if e == ("verify", dst / name))
+        assert events[last_verify - 1] == ("evict", dst / name)   # evicted right before it
+
+
+def test_a_journaled_file_corrupted_later_fails_the_verify(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _tree(src, {"a": b"1" * 100, "b": b"2" * 100})
+    journal = tmp_path / "j"
+    tr.copy_tree(src, dst, journal=journal)
+    (dst / "a").write_bytes(b"X" * 100)              # same size, different bytes (unclean unplug)
+    r = tr.copy_tree(src, dst, journal=journal)
+    assert not r.verified and any(e.startswith("a:") for e in r.errors)
+
+
+def test_a_failure_mid_file_leaves_no_part_and_an_owned_journal(tmp_path, monkeypatch):
+    src, part_dir = tmp_path / "src", tmp_path / "run1.partial"
+    _tree(src, {"a": b"1" * 100, "b": b"2" * 100})
+    calls = {"n": 0}
+    real_copy, real_write = tr._copy_stream, os.write
+
+    def copy(s, d):
+        calls["n"] += 1
+        return real_copy(s, d)
+
+    def write(fd, data):
+        if calls["n"] >= 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(tr, "_copy_stream", copy)
+    monkeypatch.setattr(tr.os, "write", write)
+    with pytest.raises(OSError):
+        tr.copy_tree(src, part_dir, journal=part_dir / tr.JOURNAL_NAME)
+    monkeypatch.undo()
+    assert not list(part_dir.rglob("*" + tr.fsutil.PART_SUFFIX))
+    assert (part_dir / tr.JOURNAL_NAME).exists()    # owned: cleanup_partial may remove it
+    assert (src / "a").exists() and (src / "b").exists()
