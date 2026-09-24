@@ -197,6 +197,7 @@ class SourceChanged(RuntimeError):
 # Only macOS has a stronger flush than fsync (F_FULLFSYNC); elsewhere fsync + os.sync is the
 # best available, so an unconfirmed strong flush is fatal only on macOS.
 STRICT_DURABILITY = sys.platform == "darwin"
+REPLACED_SUFFIX = ".replaced"
 
 
 class ConflictError(RuntimeError):
@@ -258,6 +259,10 @@ def _overlap(src: Path, dst: Path) -> str | None:
         return "destination is inside the source"
     if a.startswith(b.rstrip(os.sep) + os.sep):
         return "source is inside the destination"
+    staging = {_canon(dst.with_name(dst.name + fsutil.PARTIAL_SUFFIX)),
+               _canon(dst.with_name(dst.name + REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX))}
+    if a in staging:
+        return "source is the destination's own staging folder"
     return None
 
 

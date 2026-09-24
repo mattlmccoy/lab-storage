@@ -273,3 +273,12 @@ def test_a_resumed_partial_drops_files_no_longer_in_the_source(tmp_path):
     assert r.state == "moved"
     assert not (dst / "gone").exists() and not (dst / "old_dir").exists()
     assert hs.tree_hash(dst).hexdigest == r.content_hash
+
+
+def test_moving_the_destinations_own_staging_folder_is_refused(tmp_path):
+    dst = tmp_path / "d" / "run1"
+    src = dst.with_name("run1.partial")
+    _tree(src, {"a": b"1", tr.JOURNAL_NAME: b""})
+    with pytest.raises(tr.Refused, match="staging"):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert (src / "a").exists() and not dst.exists()
