@@ -1,11 +1,16 @@
 """Where each dataset lives, so a dataset on an unplugged drive stays visible (offline) instead
 of vanishing. content_hash is a snapshot from move time -- a hint, never truth: recompute it
-from disk before any decision that depends on it."""
+from disk before any decision that depends on it.
+
+Writes go through Catalog.transaction(path): an OS lock, a fresh read, the change, a durable
+save. A Catalog opened directly is read-only (review I1: two writers lost an update)."""
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Iterator
 
 from .fsutil import atomic_write_json
 from .hashing import nfc
@@ -14,7 +19,7 @@ SCHEMA = 1
 
 
 class CatalogError(RuntimeError):
-    """The catalog file cannot be read safely; it is never overwritten."""
+    """The catalog cannot be read or changed safely; nothing was written."""
 
 
 def _k(key: str) -> str:
@@ -35,8 +40,9 @@ class Entry:
 
 
 class Catalog:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, _writable: bool = False):
         self.path = Path(path)
+        self._writable = _writable
         self._entries: dict[str, Entry] = {}
         self._drives: dict[str, dict] = {}
         if self.path.exists():
@@ -49,12 +55,33 @@ class Catalog:
             try:
                 for e in data.get("entries", []):
                     entry = Entry(**e)
-                    self._entries[_k(entry.key)] = entry
+                    k = _k(entry.key)
+                    if k in self._entries:
+                        raise CatalogError(f"{self.path}: duplicate key {entry.key!r}")
+                    self._entries[k] = entry
                 self._drives = dict(data.get("drives", {}))
             except (TypeError, ValueError, AttributeError) as e:
                 raise CatalogError(f"{self.path}: malformed entry ({e}); not overwriting it") from e
 
+    @classmethod
+    @contextmanager
+    def transaction(cls, path: Path, *, timeout: float = 10.0) -> Iterator["Catalog"]:
+        """Locked read-modify-write. Saves durably on normal exit; writes nothing if the body
+        raises. The lock file sits next to the catalog and is never deleted."""
+        from .identity import MarkerError, _locked
+        path = Path(path)
+        lock = path.with_name(path.name + ".lock")
+        try:
+            with _locked(lock, timeout):
+                c = cls(path, _writable=True)
+                yield c
+                c.save()
+        except MarkerError as e:
+            raise CatalogError(f"{path}: {e}") from e
+
     def save(self) -> None:
+        if not self._writable:
+            raise CatalogError("open the catalog with Catalog.transaction(path) to change it")
         atomic_write_json(self.path, {
             "schema": SCHEMA,
             "entries": [asdict(e) for e in sorted(self._entries.values(), key=lambda e: e.key)],
@@ -66,16 +93,47 @@ class Catalog:
     def entries(self) -> list[Entry]:
         return sorted(self._entries.values(), key=lambda e: e.key)
 
+    def _existing(self, key: str) -> Entry:
+        e = self._entries.get(_k(key))
+        if e is None:
+            raise CatalogError(f"{key!r} is not in the catalog")
+        if e.key != key:
+            raise CatalogError(f"{key!r} clashes with catalog entry {e.key!r} (case or "
+                               "normalization differs); rename one of them")
+        return e
+
     def record(self, key: str, *, locations: list, drive_labels: dict | None = None,
                size_bytes: int, n_files: int, content_hash: str, now: str) -> Entry:
+        """First registration only. Raises if the key (in any spelling) is already present."""
+        if _k(key) in self._entries:
+            raise CatalogError(f"{key!r} is already in the catalog as "
+                               f"{self._entries[_k(key)].key!r}; use record_move/add_location")
         e = Entry(key=key, locations=list(dict.fromkeys(locations)),
                   drive_labels=dict(drive_labels or {}), size_bytes=size_bytes,
                   n_files=n_files, content_hash=content_hash, moved_at=now, last_seen_at=now)
         self._entries[_k(key)] = e
         return e
 
+    def record_move(self, key: str, *, src_loc: str, dst_loc: str, dst_label: str | None = None,
+                    size_bytes: int, n_files: int, content_hash: str, now: str) -> Entry:
+        """A completed move: drop src_loc, add dst_loc, keep every other location (an offline
+        drive's copy stays listed). Registers the dataset if the catalog has not seen it."""
+        if _k(key) not in self._entries:
+            return self.record(key, locations=[dst_loc],
+                               drive_labels={dst_loc: dst_label} if dst_label else None,
+                               size_bytes=size_bytes, n_files=n_files,
+                               content_hash=content_hash, now=now)
+        e = self._existing(key)
+        e.locations = list(dict.fromkeys([x for x in e.locations if x != src_loc] + [dst_loc]))
+        e.drive_labels.pop(src_loc, None)
+        if dst_label:
+            e.drive_labels[dst_loc] = dst_label
+        e.size_bytes, e.n_files, e.content_hash = size_bytes, n_files, content_hash
+        e.moved_at = e.last_seen_at = now
+        return e
+
     def add_location(self, key: str, loc: str, *, label: str | None = None, now: str) -> None:
-        e = self._entries[_k(key)]
+        e = self._existing(key)
         if loc not in e.locations:
             e.locations.append(loc)
         if label:
@@ -83,8 +141,12 @@ class Catalog:
         e.last_seen_at = now
 
     def remove_location(self, key: str, loc: str, *, now: str) -> None:
-        e = self._entries[_k(key)]
-        e.locations = [x for x in e.locations if x != loc]
+        e = self._existing(key)
+        remaining = [x for x in e.locations if x != loc]
+        if not remaining:
+            raise CatalogError(f"{key!r}: removing {loc!r} would leave no location; "
+                               "use forget() if the dataset is really gone")
+        e.locations = remaining
         e.drive_labels.pop(loc, None)
         e.last_seen_at = now
 
@@ -99,11 +161,19 @@ class Catalog:
 
     def rekey_drive(self, old: str, new: str) -> None:
         if old in self._drives:
-            self._drives[new] = self._drives.pop(old)
+            moved = self._drives.pop(old)
+            kept = self._drives.get(new)
+            if kept is None or moved.get("last_seen_at", "") > kept.get("last_seen_at", ""):
+                self._drives[new] = moved
         for e in self._entries.values():
             e.locations = list(dict.fromkeys(new if x == old else x for x in e.locations))
             if old in e.drive_labels:
                 e.drive_labels[new] = e.drive_labels.pop(old)
 
-    def on_drive(self, drive_key: str) -> list[Entry]:
-        return [e for e in self.entries() if drive_key in e.locations]
+    def on_drive(self, drive_key: str) -> list[Entry] | None:
+        """Datasets recorded on drive_key; None if the catalog has never seen that drive
+        (unknown is not evidence of empty)."""
+        held = [e for e in self.entries() if drive_key in e.locations]
+        if not held and drive_key not in self._drives:
+            return None
+        return held
