@@ -20,8 +20,8 @@ def test_move_copies_commits_then_deletes_source_in_order(tmp_path):
     _tree(src, {"a": b"1" * 100, "b/c": b"2" * 200})
     before = hs.tree_hash(src).hexdigest
     order = []
-    r = tr.move_dataset(src, dst, on_committed=lambda res: order.append(("commit", src.exists(), dst.exists())))
-    assert order == [("commit", True, True)]          # catalog recorded while source still exists
+    r = tr.move_dataset(src, dst, on_committed=lambda res: order.append(("commit", src.with_name("run1" + tr.fsutil.DELETING_SUFFIX).exists(), dst.exists())))
+    assert order == [("commit", True, True)]          # the source still exists (renamed out of reach) when the catalog is recorded
     assert r.state == "moved" and r.content_hash == before
     assert not src.exists() and hs.tree_hash(dst).hexdigest == before
     assert not (dst / tr.JOURNAL_NAME).exists()
@@ -290,3 +290,121 @@ def test_a_journal_left_in_the_destination_by_a_crash_is_not_content(tmp_path):
     _tree(dst, {"a": b"1", tr.JOURNAL_NAME: b'{"rel": "a", "sha256": "x"}\n'})
     r = tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
     assert r.state == "already_present" and not src.exists()
+
+
+@pytest.mark.parametrize("case", ["missing", "symlinked_dir", "a_file"])
+def test_a_source_that_is_not_a_real_folder_is_refused(tmp_path, case):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    committed = []
+    if case == "symlinked_dir":
+        _tree(tmp_path / "elsewhere", {"a": b"1"})
+        src.parent.mkdir(parents=True)
+        src.symlink_to(tmp_path / "elsewhere")
+    elif case == "a_file":
+        src.parent.mkdir(parents=True)
+        src.write_bytes(b"not a folder")
+    with pytest.raises(tr.Refused, match="not a folder|missing"):
+        tr.move_dataset(src, dst, on_committed=committed.append,
+                        free_bytes=1 << 30, appledouble=False)
+    assert committed == [] and not dst.exists()
+    if case == "symlinked_dir":
+        assert (tmp_path / "elsewhere" / "a").exists()
+
+
+def test_the_source_is_out_of_reach_while_the_move_commits(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+
+    def commit(res):
+        (src / "late.bin").write_bytes(b"late")          # a tool writing into the run right now
+
+    with pytest.raises(OSError):
+        tr.move_dataset(src, dst, on_committed=commit, free_bytes=1 << 30, appledouble=False)
+    assert (src / "a").exists()                            # put back: nothing was committed
+    assert not src.with_name("run1" + tr.fsutil.DELETING_SUFFIX).exists()
+
+
+def test_a_failed_source_removal_after_commit_is_reported_and_finishable(tmp_path, monkeypatch):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1", "b/c": b"2"})
+    real = tr.fsutil.remove_tree
+
+    def stuck(path, *a, **k):
+        if tr.Path(path).name.endswith(tr.fsutil.DELETING_SUFFIX):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(tr.fsutil, "remove_tree", stuck)
+    with pytest.raises(tr.SourceNotRemoved) as e:
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    monkeypatch.undo()
+    assert e.value.result.state == "moved" and e.value.remaining.exists()
+    assert not src.exists()                                 # the retry cannot re-offer it
+    tr.finish_source_removal(e.value.remaining, dst)
+    assert not e.value.remaining.exists() and (dst / "b" / "c").read_bytes() == b"2"
+
+
+def test_finish_source_removal_refuses_anything_not_in_the_destination(tmp_path):
+    left, dst = tmp_path / "l" / "run1.lab-storage-deleting", tmp_path / "d" / "run1"
+    _tree(left, {"a": b"1", "only_here": b"unique"})
+    _tree(dst, {"a": b"1"})
+    with pytest.raises(tr.Refused, match="only_here"):
+        tr.finish_source_removal(left, dst)
+    assert (left / "only_here").exists()
+
+
+def test_an_unfinished_removal_blocks_a_new_move_of_the_same_source(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    _tree(src.with_name("run1" + tr.fsutil.DELETING_SUFFIX), {"a": b"old"})
+    with pytest.raises(tr.Refused, match="finish_source_removal"):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert not dst.exists() and (src / "a").exists()
+
+
+def test_the_guard_runs_inside_the_lock(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    events = []
+
+    @contextlib.contextmanager
+    def lock(key):
+        events.append("lock")
+        yield
+        events.append("unlock")
+
+    def guard(key):
+        events.append("guard")
+        return None
+
+    tr.move_dataset(src, dst, guard=guard, lock=lock, free_bytes=1 << 30, appledouble=False)
+    assert events[:2] == ["lock", "guard"]
+
+
+def test_names_that_differ_only_in_case_or_normalization_are_refused(tmp_path, monkeypatch):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a.txt": b"1"})
+    real = tr.hashing.iter_files
+    monkeypatch.setattr(tr.hashing, "iter_files",
+                        lambda root: ["A.txt", "a.txt"] if tr.Path(root) == src else real(root))
+    with pytest.raises(tr.Refused, match="differ only in case"):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    monkeypatch.undo()
+    assert (src / "a.txt").exists() and not dst.exists()
+
+
+@pytest.mark.skipif(sys.platform in ("darwin", "win32"), reason="needs a case-sensitive fs")
+def test_real_case_clash_on_a_case_sensitive_fs(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"A.txt": b"1", "a.txt": b"2"})
+    with pytest.raises(tr.Refused, match="differ only in case"):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+
+
+def test_a_missing_source_with_an_existing_destination_is_refused(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(dst, {"a": b"1"})
+    src.parent.mkdir(parents=True)
+    with pytest.raises(tr.Refused, match="missing|not a folder"):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert (dst / "a").read_bytes() == b"1"

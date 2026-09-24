@@ -198,3 +198,34 @@ def test_find_leftovers_lists_owned_staging_and_asides_only(tmp_path):
     _tree(area / "run3.partial", {"x": b"theirs"})                # another tool's
     _tree(area / "run4", {"x": b"a dataset"})
     assert [p.name for p in tr.find_leftovers(area)] == ["run1.partial", "run2.replaced.partial"]
+
+
+def test_resolve_with_the_source_gone_is_refused(tmp_path):
+    src, dst = _pair(tmp_path)
+    exp = _conflict(src, dst)
+    tr.fsutil.remove_tree(src)
+    for keep in ("source", "destination"):
+        with pytest.raises(tr.Refused, match="missing|not a folder"):
+            tr.resolve_conflict(src, dst, keep=keep, expected=exp)
+    assert (dst / "m.json").read_bytes() == b"destination"
+
+
+def test_a_cancelled_keep_source_puts_the_old_destination_back(tmp_path):
+    src, dst = _pair(tmp_path)
+    exp = _conflict(src, dst)
+    with pytest.raises(tr.Cancelled):
+        tr.resolve_conflict(src, dst, keep="source", expected=exp, cancel=lambda: True,
+                            free_bytes=1 << 30, appledouble=False)
+    assert (dst / "m.json").read_bytes() == b"destination" and (src / "m.json").exists()
+
+
+def test_keep_destination_takes_the_source_out_of_reach_before_committing(tmp_path):
+    src, dst = _pair(tmp_path)
+    exp = _conflict(src, dst)
+
+    def commit(res):
+        (src / "late.bin").write_bytes(b"late")
+
+    with pytest.raises(OSError):
+        tr.resolve_conflict(src, dst, keep="destination", expected=exp, on_committed=commit)
+    assert (src / "m.json").read_bytes() == b"source"

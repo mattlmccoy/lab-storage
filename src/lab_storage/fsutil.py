@@ -28,6 +28,7 @@ JUNK_NAMES_ANY_CASE = frozenset({"thumbs.db", "desktop.ini"})     # Windows Expl
 APPLEDOUBLE_FS = frozenset({"exfat", "msdos", "vfat", "fat", "fat16", "fat32"})
 PARTIAL_SUFFIX = ".partial"   # a dataset directory still being written
 PART_SUFFIX = ".part"         # a single file still being written
+DELETING_SUFFIX = ".lab-storage-deleting"   # a moved dataset's source, being removed
 
 
 def is_junk(name: str) -> bool:
@@ -38,7 +39,7 @@ def is_junk(name: str) -> bool:
 
 
 def is_staging(name: str) -> bool:
-    return name.endswith(PARTIAL_SUFFIX) or name.endswith(PART_SUFFIX)
+    return name.endswith((PARTIAL_SUFFIX, PART_SUFFIX, DELETING_SUFFIX))
 
 
 def listable(name: str) -> bool:

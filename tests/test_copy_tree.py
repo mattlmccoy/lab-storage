@@ -216,3 +216,21 @@ def test_a_failure_mid_file_leaves_no_part_and_an_owned_journal(tmp_path, monkey
     assert not list(part_dir.rglob("*" + tr.fsutil.PART_SUFFIX))
     assert (part_dir / tr.JOURNAL_NAME).exists()    # owned: cleanup_partial may remove it
     assert (src / "a").exists() and (src / "b").exists()
+
+
+def test_copy_tree_never_overwrites_a_differing_file_by_default(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _tree(src, {"a": b"new", "b": b"2"})
+    _tree(dst, {"a": b"edited on the drive"})
+    with pytest.raises(tr.ConflictError) as e:
+        tr.copy_tree(src, dst)
+    assert e.value.diff.differ == ["a"]
+    assert (dst / "a").read_bytes() == b"edited on the drive" and (dst / "b").read_bytes() == b"2"
+
+
+def test_copy_tree_overwrites_only_when_asked(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    _tree(src, {"a": b"new"})
+    _tree(dst, {"a": b"old-and-longer"})
+    r = tr.copy_tree(src, dst, overwrite=True)
+    assert r.verified and (dst / "a").read_bytes() == b"new"

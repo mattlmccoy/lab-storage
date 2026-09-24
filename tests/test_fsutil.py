@@ -205,3 +205,7 @@ def test_flush_paths_raises_for_a_missing_path(tmp_path):
 def test_is_read_only_raises_for_a_missing_path(tmp_path):
     with pytest.raises(FileNotFoundError):
         fs.is_read_only(tmp_path / "missing")
+
+
+def test_the_deleting_suffix_is_staging_not_a_dataset():
+    assert fs.is_staging("run1" + fs.DELETING_SUFFIX) and not fs.listable("run1.lab-storage-deleting")

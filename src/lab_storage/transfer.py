@@ -101,11 +101,11 @@ def _iter_dirs(root: Path) -> list[str]:
     return sorted(out)
 
 
-def copy_tree(src: Path, dst: Path, *, skip_identical: bool = True,
+def copy_tree(src: Path, dst: Path, *, skip_identical: bool = True, overwrite: bool = False,
               on_progress: Callable[[int, int], None] | None = None,
               cancel: Callable[[], bool] | None = None,
               journal: Path | None = None) -> CopyResult:
-    """Copy src into dst and verify EVERY file from the device before returning.
+    """Copy src into dst and verify EVERY file from the device before returning. A destination file that differs is left untouched and reported (ConflictError) unless overwrite=True.
     The journal and the size+hash skip check only save REWRITING a file already present;
     each file, written or skipped, is flushed, evicted from the page cache and re-hashed.
     A failure mid-file removes that file's .part before the error propagates."""
@@ -116,6 +116,7 @@ def copy_tree(src: Path, dst: Path, *, skip_identical: bool = True,
     done = 0
     verified_before = _load_journal(journal)
     expected: dict[str, tuple[str, int]] = {}      # rel -> (sha256, bytes) every file must match
+    conflicts: list[str] = []
     res = CopyResult()
     dirs = _iter_dirs(src)
     dst.mkdir(parents=True, exist_ok=True)
@@ -129,16 +130,23 @@ def copy_tree(src: Path, dst: Path, *, skip_identical: bool = True,
             raise Cancelled(f"cancelled before {rel}")
         s, d = src / rel, dst / rel
         d.parent.mkdir(parents=True, exist_ok=True)
-        if skip_identical and d.exists() and d.stat().st_size == sizes[rel]:
-            src_digest, _b, n_src = hashing._hash_path(s, False)
-            if rel in verified_before:
-                dst_digest = verified_before[rel]
-            else:
-                hashing.evict(d)
-                dst_digest = hashing.hash_file(d, nocache=True)[0]
-            if src_digest == dst_digest:
-                expected[rel] = (src_digest, n_src)
-                res.files_skipped += 1
+        if d.exists():
+            if skip_identical and d.stat().st_size == sizes[rel]:
+                src_digest, _b, n_src = hashing._hash_path(s, False)
+                if rel in verified_before:
+                    dst_digest = verified_before[rel]
+                else:
+                    hashing.evict(d)
+                    dst_digest = hashing.hash_file(d, nocache=True)[0]
+                if src_digest == dst_digest:
+                    expected[rel] = (src_digest, n_src)
+                    res.files_skipped += 1
+                    done += sizes[rel]
+                    if on_progress:
+                        on_progress(done, total)
+                    continue
+            if not overwrite:                       # never clobber a differing file silently
+                conflicts.append(rel)
                 done += sizes[rel]
                 if on_progress:
                     on_progress(done, total)
@@ -173,6 +181,8 @@ def copy_tree(src: Path, dst: Path, *, skip_identical: bool = True,
         res.digests[hashing.nfc(rel)] = (n, digest)     # size = bytes actually hashed
         if verified_before.get(rel) != digest:
             _append_journal(journal, rel, digest)
+    if conflicts:
+        raise ConflictError(dst.name, hashing.Diff([], [], sorted(conflicts)))
     return res
 
 
@@ -192,6 +202,17 @@ class NotDurable(RuntimeError):
 class SourceChanged(RuntimeError):
     """The source changed while it was being moved (a file added, removed or modified). Both
     copies were kept and nothing was recorded; stop the writer and rerun the move."""
+
+
+class SourceNotRemoved(RuntimeError):
+    """The move IS committed (destination verified, durable, recorded), but the source could not
+    be fully removed. `result` is the committed MoveResult; `remaining` is the source, already
+    renamed to <name>.lab-storage-deleting. Finish with finish_source_removal(remaining, dst)."""
+
+    def __init__(self, result: "MoveResult", remaining: Path, cause: BaseException):
+        self.result, self.remaining = result, Path(remaining)
+        super().__init__(f"{result.key}: moved and recorded, but {self.remaining} could not be "
+                         f"removed ({cause}); finish with finish_source_removal()")
 
 
 # Only macOS has a stronger flush than fsync (F_FULLFSYNC); elsewhere fsync + os.sync is the
@@ -219,7 +240,7 @@ class ConflictError(RuntimeError):
 
 @dataclass
 class MoveResult:
-    state: str                 # "moved" | "already_present"
+    state: str                 # "moved" | "already_present" | "kept_both"
     key: str
     content_hash: str
     n_files: int
@@ -244,8 +265,8 @@ def _needed_bytes(src: Path, alloc_unit: int, appledouble: bool) -> int:
     files = hashing.iter_files(src)
     n_dirs = 1 + len(_iter_dirs(src))                 # the dataset directory + every subdir
     sizes = [(src / r).stat().st_size for r in files]
-    # the resume journal lives in the partial: one "<64-hex digest>  <rel>\n" line per file
-    sizes.append(sum(len(r.encode("utf-8")) + 67 for r in files))
+    # the resume journal lives in the partial: one JSON line {"rel": ..., "sha256": ...} per file
+    sizes.append(sum(len(r.encode("utf-8")) + 96 for r in files))
     return fsutil.space_needed(sizes, n_dirs, alloc_unit, appledouble=appledouble)
 
 
@@ -258,7 +279,7 @@ def _overlap(src: Path, dst: Path) -> str | None:
     """Why src and dst are the same folder or nested, or None. A move between overlapping
     paths would delete the only copy (review C1, measured)."""
     a, b = _canon(src), _canon(dst)
-    if a == b or (dst.exists() and os.path.samefile(src, dst)):
+    if a == b or (src.exists() and dst.exists() and os.path.samefile(src, dst)):
         return "source and destination are the same folder"
     if b.startswith(a.rstrip(os.sep) + os.sep):
         return "destination is inside the source"
@@ -299,6 +320,77 @@ def _prune_partial(partial: Path, src: Path) -> None:
             fsutil.remove_tree(partial / rel)
 
 
+def _require_real_folder(src: Path, key: str) -> None:
+    if src.is_symlink() or not src.is_dir():
+        raise Refused(f"{key}: source {src} is missing or not a folder (drive unplugged?)")
+    doomed = src.with_name(src.name + fsutil.DELETING_SUFFIX)
+    if doomed.exists():
+        raise Refused(f"{key}: {doomed.name} is left from an earlier move whose source removal "
+                      "did not finish; run finish_source_removal() on it first")
+
+
+def _name_clashes(src: Path) -> list[str]:
+    """Names in src that differ only in case or Unicode normalization: exFAT (and macOS) cannot
+    keep them apart, so one would silently replace the other on the destination."""
+    seen: dict[str, str] = {}
+    clashes = []
+    for rel in list(hashing.iter_files(src)) + _iter_dirs(src):
+        k = hashing.nfc(rel).casefold()
+        if k in seen and seen[k] != rel:
+            clashes.append(f"{seen[k]} / {rel}")
+        seen.setdefault(k, rel)
+    return clashes
+
+
+def _snapshot_or_refuse(src: Path, key: str) -> tuple:
+    try:
+        clashes = _name_clashes(src)
+        if clashes:
+            raise Refused(f"{key}: names differ only in case or normalization ({clashes[:5]}); "
+                          "rename them first")
+        return _snapshot(src)
+    except hashing.SymlinkInDataset as e:
+        raise Refused(f"{key}: contains symlinks ({', '.join(e.paths)}); "
+                      "replace them with real files or remove them first") from e
+
+
+def _commit_then_remove_source(src: Path, dst: Path, before: tuple, res: "MoveResult",
+                               key: str, on_committed) -> "MoveResult":
+    """Take the source out of reach (rename), prove it unchanged, commit, then delete it.
+    A tool writing into src after this point fails instead of losing the write (review I3).
+    If the check or the commit fails, the source is renamed back and nothing is recorded."""
+    doomed = src.with_name(src.name + fsutil.DELETING_SUFFIX)
+    os.replace(src, doomed)
+    try:
+        if _snapshot(doomed) != before:
+            raise SourceChanged(f"{key}: the source changed during the move; both copies were "
+                                "kept and nothing was recorded. Stop the writer and retry.")
+        if on_committed:
+            on_committed(res)
+    except BaseException:
+        os.replace(doomed, src)
+        raise
+    try:
+        fsutil.remove_tree(doomed)
+    except OSError as e:
+        raise SourceNotRemoved(res, doomed, e) from e
+    return res
+
+
+def finish_source_removal(remaining: Path, dst: Path) -> None:
+    """Delete what is left of a source whose move is already committed -- only if every
+    remaining file is byte-identical in dst (read from the device). Otherwise Refused."""
+    remaining, dst = Path(remaining), Path(dst)
+    if not remaining.exists():
+        return
+    a, b = hashing.tree_hash(remaining), hashing.tree_hash(dst, nocache=True)
+    extra = sorted(r for r, v in a.files.items() if b.files.get(r) != v)
+    if extra:
+        raise Refused(f"{remaining} holds files not identical in {dst}: {extra[:10]}; "
+                      "not deleting")
+    fsutil.remove_tree(remaining)
+
+
 def cleanup_partial(dst: Path) -> bool:
     """Remove <dst>.partial only if it carries OUR journal (another tool's staging dir on a
     shared drive is left alone). Returns True when something was removed."""
@@ -318,23 +410,21 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
                  mutable_paths: tuple = (),
                  alloc_unit: int | None = None, free_bytes: int | None = None,
                  appledouble: bool | None = None) -> MoveResult:
-    """Move one dataset directory. Source is deleted last, only after verify + rename + the
-    caller's on_committed hook (the catalog update) all succeeded."""
+    """Move one dataset directory. The source is deleted last: after the copy is verified from
+    the device, renamed into place and flushed, the source is renamed out of reach, re-checked
+    unchanged, and the caller's on_committed hook (the catalog update) has succeeded."""
     src, dst = Path(src), Path(dst)
     key = key or src.name
-    if guard is not None:
-        reason = guard(key)
-        if reason:
-            raise Refused(reason)
     with (lock(key) if lock is not None else nullcontext()):
+        if guard is not None:
+            reason = guard(key)
+            if reason:
+                raise Refused(reason)
         why = _overlap(src, dst)
         if why:
             raise Refused(f"{key}: {why}; refusing (it would delete the only copy)")
-        try:
-            before = _snapshot(src)                # also refuses symlinks up front
-        except hashing.SymlinkInDataset as e:
-            raise Refused(f"{key}: contains symlinks ({', '.join(e.paths)}); "
-                          "replace them with real files or remove them first") from e
+        _require_real_folder(src, key)
+        before = _snapshot_or_refuse(src, key)
         clash = fsutil.casefold_collision(dst.parent, dst.name)
         if clash:
             raise Refused(f"{key}: '{clash}' already exists and differs only in case")
@@ -345,11 +435,7 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
                 raise ConflictError(key, diff, a.hexdigest, b.hexdigest)
             res = MoveResult("already_present", key, a.hexdigest, a.n_files, a.size_bytes)
             res.device_flushed = _require_durable(dst, key)   # an earlier run may not have
-            _require_unchanged(src, before, key)
-            if on_committed:
-                on_committed(res)
-            fsutil.remove_tree(src)
-            return res
+            return _commit_then_remove_source(src, dst, before, res, key, on_committed)
         dst.parent.mkdir(parents=True, exist_ok=True)
         partial = dst.with_name(dst.name + fsutil.PARTIAL_SUFFIX)
         journal = partial / JOURNAL_NAME
@@ -373,7 +459,7 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
                           f"(allocation unit {unit}), only {free} free")
         try:
             copy = copy_tree(src, partial, on_progress=on_progress, cancel=cancel,
-                             journal=journal)
+                             journal=journal, overwrite=True)   # the partial is our staging
         except Cancelled:
             raise                                  # keep the partial: a rerun resumes it
         except Exception:
@@ -388,25 +474,24 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
         os.replace(partial, dst)
         (dst / JOURNAL_NAME).unlink(missing_ok=True)   # after the rename: a failed rename
         strong = _require_durable(dst, key)            # still leaves an owned partial
-        _require_unchanged(src, before, key)
         th = hashing.TreeHash.from_files(copy.digests)   # verified digests: no 2nd drive read
         res = MoveResult("moved", key, th.hexdigest, th.n_files, th.size_bytes, copy,
                          device_flushed=strong and copy.device_flushed)
-        if on_committed:
-            on_committed(res)
-        fsutil.remove_tree(src)
-        return res
+        return _commit_then_remove_source(src, dst, before, res, key, on_committed)
 
 
 def find_leftovers(folder: Path) -> list[Path]:
-    """This library's hidden folders in `folder`: journal-owned `<name>.partial` staging and
-    `<name>.replaced.partial` asides from an interrupted keep=source. For display and cleanup;
-    another tool's `.partial` (no journal) is never listed."""
+    """This library's hidden folders in `folder`: journal-owned `<name>.partial` staging,
+    `<name>.replaced.partial` asides from an interrupted keep=source (they hold the PREVIOUS
+    destination), and `<name>.lab-storage-deleting` sources whose removal did not finish. For
+    display and cleanup; another tool's `.partial` (no journal) is never listed."""
     out = []
     for p in sorted(Path(folder).iterdir()):
         if not p.is_dir():
             continue
         if p.name.endswith(REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX):
+            out.append(p)
+        elif p.name.endswith(fsutil.DELETING_SUFFIX):
             out.append(p)
         elif p.name.endswith(fsutil.PARTIAL_SUFFIX) and (p / JOURNAL_NAME).exists():
             out.append(p)
@@ -433,15 +518,19 @@ def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
                      expected: tuple[str, str] | None = None,
                      guard: Callable[[str], str | None] | None = None,
                      lock: Callable[[str], ContextManager] | None = None,
-                     on_committed: Callable[[MoveResult], None] | None = None) -> MoveResult:
+                     on_committed: Callable[[MoveResult], None] | None = None,
+                     on_progress: Callable[[int, int], None] | None = None,
+                     cancel: Callable[[], bool] | None = None,
+                     alloc_unit: int | None = None, free_bytes: int | None = None,
+                     appledouble: bool | None = None) -> MoveResult:
     """Explicit way out of a ConflictError, chosen by the user.
     `expected` is ConflictError.expected -- the (source, destination) state the user saw. The
     choice is applied only if both copies still hash to it; otherwise a fresh ConflictError is
     raised and nothing changes. An interrupted earlier keep='source' is rolled back first.
     keep="source": replace the destination with the source (old copy set aside, removed only
       after the new copy is committed); the source is then deleted by move_dataset.
-    keep="destination": the destination stays; after a durable flush and an unchanged-source
-      check, the source is deleted.
+    keep="destination": the destination stays; after a durable flush the source is taken out
+      of reach, re-checked unchanged, committed and deleted.
     keep="both": change nothing; the caller records both locations."""
     src, dst = Path(src), Path(dst)
     key = key or src.name
@@ -453,19 +542,20 @@ def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
     if expected is None:
         raise ValueError("keep=source|destination needs expected=ConflictError.expected "
                          "(the state the user decided on)")
-    if guard is not None:
-        reason = guard(key)
-        if reason:
-            raise Refused(reason)
     with (lock(key) if lock is not None else nullcontext()):
+        if guard is not None:
+            reason = guard(key)
+            if reason:
+                raise Refused(reason)
         why = _overlap(src, dst)
         if why:
             raise Refused(f"{key}: {why}; refusing (it would delete the only copy)")
+        _require_real_folder(src, key)
         aside = dst.with_name(dst.name + REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX)
         _roll_back_interrupted_swap(src, dst, aside, key)
         if not dst.exists():
             raise Refused(f"{key}: the destination is gone; nothing to resolve")
-        before = _snapshot(src)
+        before = _snapshot_or_refuse(src, key)
         a, b = hashing.tree_hash(src), hashing.tree_hash(dst, nocache=True)
         if (a.hexdigest, b.hexdigest) != tuple(expected):
             raise ConflictError(key, hashing.diff_trees(a, b), a.hexdigest, b.hexdigest,
@@ -473,15 +563,13 @@ def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
         if keep == "destination":
             res = MoveResult("already_present", key, b.hexdigest, b.n_files, b.size_bytes)
             res.device_flushed = _require_durable(dst, key)
-            _require_unchanged(src, before, key)
-            if on_committed:
-                on_committed(res)
-            fsutil.remove_tree(src)
-            return res
+            return _commit_then_remove_source(src, dst, before, res, key, on_committed)
         _require_unchanged(src, before, key)
         os.replace(dst, aside)                   # old copy kept until the new one is committed
         try:
-            res = move_dataset(src, dst, key=key, on_committed=on_committed)
+            res = move_dataset(src, dst, key=key, on_committed=on_committed,
+                               on_progress=on_progress, cancel=cancel, alloc_unit=alloc_unit,
+                               free_bytes=free_bytes, appledouble=appledouble)
         except BaseException:
             if not dst.exists() and aside.exists():
                 os.replace(aside, dst)           # the new copy never landed: put the old back
