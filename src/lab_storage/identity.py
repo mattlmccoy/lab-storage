@@ -143,7 +143,10 @@ def _locked(lock: Path, timeout: float):
         finally:
             _unlock(fd)
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:                  # drive yanked: keep the original error visible
+            pass
 
 
 def ensure_marker(mount: str | os.PathLike, tool: str, folder: str, *, label: str,

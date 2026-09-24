@@ -196,3 +196,16 @@ def test_missing_volume_uuid_is_filled_in_on_the_next_write(tmp_path):
     idn.ensure_marker(tmp_path, "flir", "FLIR-recordings", label="SSD", uuid_fn=lambda m: None)
     m = idn.ensure_marker(tmp_path, "heatr", "HEATR-data", label="SSD", uuid_fn=lambda m: UUID)
     assert m["volume_uuid"] == UUID
+
+
+def test_a_failing_close_does_not_mask_the_original_error(tmp_path, monkeypatch):
+    real_close = idn.os.close
+
+    def close(fd):
+        real_close(fd)
+        raise OSError(5, "Input/output error (drive yanked)")
+
+    monkeypatch.setattr(idn.os, "close", close)
+    with pytest.raises(RuntimeError, match="inside"):
+        with idn._locked(tmp_path / idn.LOCK_NAME, 1.0):
+            raise RuntimeError("inside")
