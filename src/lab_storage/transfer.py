@@ -201,14 +201,19 @@ REPLACED_SUFFIX = ".replaced"
 
 
 class ConflictError(RuntimeError):
-    """The destination already holds this key with different content; both copies kept."""
+    """The destination already holds this key with different content; both copies kept.
+    `expected` = (source tree hash, destination tree hash) as shown to the user; pass it to
+    resolve_conflict so the choice is applied only to that exact state."""
 
-    def __init__(self, key: str, diff: hashing.Diff):
+    def __init__(self, key: str, diff: hashing.Diff, src_hash: str = "", dst_hash: str = "",
+                 *, stale: bool = False):
         self.key, self.diff = key, diff
+        self.expected = (src_hash, dst_hash)
         kind = "only mutable sidecar files differ" if diff.sidecar_only else "data differs"
+        lead = ("the copies changed since the diff was shown; review this new diff"
+                if stale else "the destination already holds different content for this key")
         super().__init__(
-            f"{key}: the destination already holds different content for this key "
-            f"({kind}; differ={diff.differ}, only_source={diff.only_a}, "
+            f"{key}: {lead} ({kind}; differ={diff.differ}, only_source={diff.only_a}, "
             f"only_destination={diff.only_b}). Resolve with keep=source|destination|both.")
 
 
@@ -337,7 +342,7 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
             a, b = hashing.tree_hash(src), hashing.tree_hash(dst, nocache=True)
             diff = hashing.diff_trees(a, b, mutable_paths=mutable_paths)
             if not diff.identical:
-                raise ConflictError(key, diff)
+                raise ConflictError(key, diff, a.hexdigest, b.hexdigest)
             res = MoveResult("already_present", key, a.hexdigest, a.n_files, a.size_bytes)
             res.device_flushed = _require_durable(dst, key)   # an earlier run may not have
             _require_unchanged(src, before, key)
@@ -393,15 +398,50 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
         return res
 
 
+def find_leftovers(folder: Path) -> list[Path]:
+    """This library's hidden folders in `folder`: journal-owned `<name>.partial` staging and
+    `<name>.replaced.partial` asides from an interrupted keep=source. For display and cleanup;
+    another tool's `.partial` (no journal) is never listed."""
+    out = []
+    for p in sorted(Path(folder).iterdir()):
+        if not p.is_dir():
+            continue
+        if p.name.endswith(REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX):
+            out.append(p)
+        elif p.name.endswith(fsutil.PARTIAL_SUFFIX) and (p / JOURNAL_NAME).exists():
+            out.append(p)
+    return out
+
+
+def _roll_back_interrupted_swap(src: Path, dst: Path, aside: Path, key: str) -> None:
+    """An earlier keep='source' set the old destination aside and did not finish. Restore the
+    state the user decided on: put the aside back if dst is missing, or if dst holds nothing
+    that is not also in src (it is our own interrupted copy). Otherwise refuse."""
+    if not aside.exists():
+        return
+    if dst.exists():
+        d = hashing.diff_trees(hashing.tree_hash(src), hashing.tree_hash(dst, nocache=True))
+        if d.differ or d.only_b:
+            raise Refused(f"{key}: {aside.name} holds the previous destination from an "
+                          f"interrupted keep=source, and {dst.name} has content not in the "
+                          "source; resolve by hand")
+        fsutil.remove_tree(dst)
+    os.replace(aside, dst)
+
+
 def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
+                     expected: tuple[str, str] | None = None,
                      guard: Callable[[str], str | None] | None = None,
                      lock: Callable[[str], ContextManager] | None = None,
                      on_committed: Callable[[MoveResult], None] | None = None) -> MoveResult:
     """Explicit way out of a ConflictError, chosen by the user.
-    keep="source": replace the destination with the source. The old destination is set aside
-      under a fixed hidden name and removed only after the new copy is committed; a crashed
-      attempt is recovered on the next call. Then the source is deleted (by move_dataset).
-    keep="destination": the destination stays; after a durable flush, the source is deleted.
+    `expected` is ConflictError.expected -- the (source, destination) state the user saw. The
+    choice is applied only if both copies still hash to it; otherwise a fresh ConflictError is
+    raised and nothing changes. An interrupted earlier keep='source' is rolled back first.
+    keep="source": replace the destination with the source (old copy set aside, removed only
+      after the new copy is committed); the source is then deleted by move_dataset.
+    keep="destination": the destination stays; after a durable flush and an unchanged-source
+      check, the source is deleted.
     keep="both": change nothing; the caller records both locations."""
     src, dst = Path(src), Path(dst)
     key = key or src.name
@@ -410,6 +450,9 @@ def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
     if keep == "both":
         th = hashing.tree_hash(src)
         return MoveResult("kept_both", key, th.hexdigest, th.n_files, th.size_bytes)
+    if expected is None:
+        raise ValueError("keep=source|destination needs expected=ConflictError.expected "
+                         "(the state the user decided on)")
     if guard is not None:
         reason = guard(key)
         if reason:
@@ -418,17 +461,25 @@ def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
         why = _overlap(src, dst)
         if why:
             raise Refused(f"{key}: {why}; refusing (it would delete the only copy)")
+        aside = dst.with_name(dst.name + REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX)
+        _roll_back_interrupted_swap(src, dst, aside, key)
+        if not dst.exists():
+            raise Refused(f"{key}: the destination is gone; nothing to resolve")
+        before = _snapshot(src)
+        a, b = hashing.tree_hash(src), hashing.tree_hash(dst, nocache=True)
+        if (a.hexdigest, b.hexdigest) != tuple(expected):
+            raise ConflictError(key, hashing.diff_trees(a, b), a.hexdigest, b.hexdigest,
+                                stale=True)
         if keep == "destination":
-            th = hashing.tree_hash(dst, nocache=True)
-            res = MoveResult("already_present", key, th.hexdigest, th.n_files, th.size_bytes)
+            res = MoveResult("already_present", key, b.hexdigest, b.n_files, b.size_bytes)
             res.device_flushed = _require_durable(dst, key)
+            _require_unchanged(src, before, key)
             if on_committed:
                 on_committed(res)
             fsutil.remove_tree(src)
             return res
-        aside = dst.with_name(dst.name + REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX)
-        if dst.exists() and not aside.exists():
-            os.replace(dst, aside)               # old copy kept until the new one is committed
+        _require_unchanged(src, before, key)
+        os.replace(dst, aside)                   # old copy kept until the new one is committed
         try:
             res = move_dataset(src, dst, key=key, on_committed=on_committed)
         except BaseException:
