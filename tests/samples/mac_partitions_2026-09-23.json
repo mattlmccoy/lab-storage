@@ -1,0 +1,68 @@
+[
+ {
+  "device": "/dev/disk3s1s1",
+  "mountpoint": "/",
+  "fstype": "apfs",
+  "opts": "ro,local,rootfs,dovolfs,journaled,multilabel"
+ },
+ {
+  "device": "/dev/disk3s6",
+  "mountpoint": "/System/Volumes/VM",
+  "fstype": "apfs",
+  "opts": "rw,noexec,local,dovolfs,dontbrowse,journaled,multilabel,noatime"
+ },
+ {
+  "device": "/dev/disk3s2",
+  "mountpoint": "/System/Volumes/Preboot",
+  "fstype": "apfs",
+  "opts": "rw,local,dovolfs,dontbrowse,journaled,multilabel"
+ },
+ {
+  "device": "/dev/disk3s4",
+  "mountpoint": "/System/Volumes/Update",
+  "fstype": "apfs",
+  "opts": "rw,local,dovolfs,dontbrowse,journaled,multilabel"
+ },
+ {
+  "device": "/dev/disk1s2",
+  "mountpoint": "/System/Volumes/xarts",
+  "fstype": "apfs",
+  "opts": "rw,noexec,local,dovolfs,dontbrowse,journaled,multilabel,noatime"
+ },
+ {
+  "device": "/dev/disk1s1",
+  "mountpoint": "/System/Volumes/iSCPreboot",
+  "fstype": "apfs",
+  "opts": "rw,local,dovolfs,dontbrowse,journaled,multilabel"
+ },
+ {
+  "device": "/dev/disk1s3",
+  "mountpoint": "/System/Volumes/Hardware",
+  "fstype": "apfs",
+  "opts": "rw,local,dovolfs,dontbrowse,journaled,multilabel"
+ },
+ {
+  "device": "/dev/disk3s5",
+  "mountpoint": "/System/Volumes/Data",
+  "fstype": "apfs",
+  "opts": "rw,local,dovolfs,dontbrowse,journaled,multilabel"
+ },
+ {
+  "device": "/dev/disk3s3",
+  "mountpoint": "/Volumes/Recovery",
+  "fstype": "apfs",
+  "opts": "rw,local,dovolfs,dontbrowse,journaled,multilabel"
+ },
+ {
+  "device": "/dev/disk4s1",
+  "mountpoint": "/Volumes/Kiro CLI",
+  "fstype": "hfs",
+  "opts": "ro,nosuid,local,dovolfs,dontbrowse,ignore-ownership,multilabel"
+ },
+ {
+  "device": "/dev/disk5s1",
+  "mountpoint": "/Volumes/FLIR SSD",
+  "fstype": "exfat",
+  "opts": "rw,nosuid,local,ignore-ownership,noatime"
+ }
+]
