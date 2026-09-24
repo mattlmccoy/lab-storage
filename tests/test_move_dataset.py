@@ -282,3 +282,11 @@ def test_moving_the_destinations_own_staging_folder_is_refused(tmp_path):
     with pytest.raises(tr.Refused, match="staging"):
         tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
     assert (src / "a").exists() and not dst.exists()
+
+
+def test_a_journal_left_in_the_destination_by_a_crash_is_not_content(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    _tree(dst, {"a": b"1", tr.JOURNAL_NAME: b'{"rel": "a", "sha256": "x"}\n'})
+    r = tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert r.state == "already_present" and not src.exists()

@@ -19,7 +19,7 @@ from typing import Callable, ContextManager
 
 from . import fsutil, hashing
 
-JOURNAL_NAME = ".lab-storage-journal"
+JOURNAL_NAME = ".lab-storage-journal"   # listed in fsutil.JUNK_NAMES: never dataset content
 CHUNK = hashing.CHUNK
 logger = logging.getLogger(__name__)
 

@@ -22,7 +22,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 JUNK_NAMES = frozenset({".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd",
-                        "System Volume Information", "$RECYCLE.BIN"})
+                        "System Volume Information", "$RECYCLE.BIN",
+                        ".lab-storage-journal"})  # lab-storage's own resume journal
 JUNK_NAMES_ANY_CASE = frozenset({"thumbs.db", "desktop.ini"})     # Windows Explorer
 APPLEDOUBLE_FS = frozenset({"exfat", "msdos", "vfat", "fat", "fat16", "fat32"})
 PARTIAL_SUFFIX = ".partial"   # a dataset directory still being written
