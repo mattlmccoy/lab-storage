@@ -208,3 +208,48 @@ def test_readers_never_see_a_half_applied_update(tmp_path):
     stop.set()
     t.join()
     assert bad == []
+
+
+def test_a_late_cancel_aimed_at_a_finished_job_never_cancels_the_next(tmp_path):
+    p = tmp_path / "jobs.json"
+    a = JobStore(p)
+    a_id = a.start("move", ["x"], now=T0).job_id
+    observer = JobStore(p)
+    a.finish("done", now=T1)
+    b = JobStore(p)
+    b.start("move", ["y"], now=T1)
+    p.with_name(p.name + ".cancel").write_text(a_id, encoding="utf-8")   # the late click
+    assert b.cancel_requested() is False
+    observer.request_cancel(now=T1)                                       # a fresh click
+    assert b.cancel_requested() is True
+
+
+def test_a_cancel_requested_before_a_crash_survives_it(live_worker):
+    path, proc = live_worker
+    JobStore(path).request_cancel(now=T1)
+    _kill(proc)
+    j = JobStore(path).current()
+    assert j.state == "interrupted" and j.cancel_requested is True
+
+
+def test_a_filesystem_without_locks_raises_job_error(tmp_path, monkeypatch):
+    from lab_storage.identity import MarkerError
+
+    def no_flock(fd):
+        raise MarkerError("cannot lock the marker ([Errno 45] Operation not supported)")
+
+    monkeypatch.setattr(jb, "_try_lock", no_flock)
+    with pytest.raises(JobError, match="local disk"):
+        JobStore(tmp_path / "jobs.json").start("move", ["a"], now=T0)
+
+
+def test_a_jobs_file_reached_through_a_symlink_shares_the_lock(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    owner = JobStore(tmp_path / "a" / "jobs.json")
+    owner.start("move", ["x"], now=T0)
+    (tmp_path / "b" / "jobs.json").symlink_to(tmp_path / "a" / "jobs.json")
+    other = JobStore(tmp_path / "b" / "jobs.json")
+    assert other.current().state == "running"
+    with pytest.raises(JobBusy):
+        other.start("move", ["y"], now=T1)

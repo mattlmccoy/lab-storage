@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from .fsutil import atomic_write_json
-from .identity import _try_lock, _unlock
+from .identity import MarkerError, _try_lock, _unlock
 
 STATES = ("running", "done", "failed", "cancelled", "interrupted")
 TERMINAL = STATES[1:]
@@ -79,7 +79,7 @@ def _load(path: Path) -> JobSnapshot | None:
 
 class JobStore:
     def __init__(self, path: Path):
-        self.path = Path(path)
+        self.path = Path(os.path.realpath(path))
         self._lockpath = self.path.with_name(self.path.name + ".lock")
         self._cancelpath = self.path.with_name(self.path.name + ".cancel")
         self._lock = threading.Lock()
@@ -90,17 +90,34 @@ class JobStore:
             if fd is not None:                 # nobody holds it: the owner is gone
                 try:
                     self._job.state = "interrupted"
+                    self._job.cancel_requested = (self._job.cancel_requested
+                                                  or self._cancel_for(self._job.job_id))
                     atomic_write_json(self.path, self._job.as_dict())
+                    self._cancelpath.unlink(missing_ok=True)
                 finally:
                     self._release(fd)
 
     # -- ownership -------------------------------------------------------------------
     def _try_own(self) -> int | None:
         fd = os.open(self._lockpath, os.O_CREAT | os.O_RDWR, 0o644)
-        if _try_lock(fd):
+        try:
+            got = _try_lock(fd)
+        except MarkerError as e:
+            os.close(fd)
+            raise JobError(f"cannot lock {self._lockpath} ({e}); keep the jobs file on a "
+                           "local disk") from e
+        if got:
             return fd
         os.close(fd)
         return None
+
+    def _cancel_for(self, job_id: str) -> bool:
+        """True if the cancel file targets this job (a late click aimed at an earlier job
+        never cancels the next one)."""
+        try:
+            return self._cancelpath.read_text(encoding="utf-8").strip() == job_id
+        except OSError:
+            return False
 
     @staticmethod
     def _release(fd: int) -> None:
@@ -130,7 +147,7 @@ class JobStore:
             job = self._job if self._owner_fd is not None else _load(self.path)
             if job is None or job.state != "running":
                 return False
-            return job.cancel_requested or self._cancelpath.exists()
+            return job.cancel_requested or self._cancel_for(job.job_id)
 
     # -- lifecycle -------------------------------------------------------------------
     def _begin(self, job: JobSnapshot) -> JobSnapshot:
@@ -201,14 +218,14 @@ class JobStore:
             live = _load(self.path)
             if live is None or live.state != "running":
                 raise JobError("no running job")
-            self._cancelpath.write_text(now, encoding="utf-8")
+            self._cancelpath.write_text(live.job_id, encoding="utf-8")
 
     def finish(self, state: str, *, now: str) -> JobSnapshot:
         if state not in TERMINAL:
             raise JobError(f"finish state must be one of {TERMINAL}")
         with self._lock:
             job = self._owned()
-            job.cancel_requested = job.cancel_requested or self._cancelpath.exists()
+            job.cancel_requested = job.cancel_requested or self._cancel_for(job.job_id)
             job.state = state
             job.updated_at = now
             atomic_write_json(self.path, job.as_dict())
