@@ -1,0 +1,200 @@
+import contextlib
+import os
+
+import pytest
+
+from lab_storage import hashing as hs
+from lab_storage import transfer as tr
+
+
+def _tree(root, files):
+    for rel, data in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+
+def test_move_copies_commits_then_deletes_source_in_order(tmp_path):
+    src, dst = tmp_path / "local" / "run1", tmp_path / "drive" / "run1"
+    _tree(src, {"a": b"1" * 100, "b/c": b"2" * 200})
+    before = hs.tree_hash(src).hexdigest
+    order = []
+    r = tr.move_dataset(src, dst, on_committed=lambda res: order.append(("commit", src.exists(), dst.exists())))
+    assert order == [("commit", True, True)]          # catalog recorded while source still exists
+    assert r.state == "moved" and r.content_hash == before
+    assert not src.exists() and hs.tree_hash(dst).hexdigest == before
+    assert not (dst / tr.JOURNAL_NAME).exists()
+    assert not dst.with_name("run1.partial").exists()
+
+
+def test_guard_refusal_moves_nothing(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    with pytest.raises(tr.Refused, match="protected"):
+        tr.move_dataset(src, dst, guard=lambda key: "protected: warm-start library")
+    assert src.exists() and not dst.exists()
+
+
+def test_lock_wraps_the_whole_move(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    events = []
+
+    @contextlib.contextmanager
+    def lock(key):
+        events.append(("in", key))
+        yield
+        events.append(("out", key))
+
+    tr.move_dataset(src, dst, lock=lock)
+    assert events == [("in", "run1"), ("out", "run1")]
+
+
+def test_not_enough_space_is_refused_using_the_allocation_unit(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {f"f{i}": b"x" for i in range(10)})          # 10 bytes of data
+    with pytest.raises(tr.Refused, match="needs"):
+        tr.move_dataset(src, dst, alloc_unit=1 << 20, free_bytes=5 << 20,
+                        appledouble=False)                                    # needs ~11.5 MiB
+    assert src.exists() and not dst.exists()
+
+
+def test_space_check_counts_appledouble_sidecars_on_exfat(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {f"f{i}": b"x" for i in range(10)})          # 10 files, 1 directory
+    # without sidecars: (10 files + 1 journal + 1 dir) MiB * 1.05 = 12.6 MiB fits in 13 MiB ...
+    tr.move_dataset(src, dst, alloc_unit=1 << 20, free_bytes=13 << 20, appledouble=False)
+    src2, dst2 = tmp_path / "l" / "run2", tmp_path / "d" / "run2"
+    _tree(src2, {f"f{i}": b"x" for i in range(10)})
+    # ... with a ._ sidecar per file, journal and directory it needs 24 MiB * 1.05: refused
+    with pytest.raises(tr.Refused, match="needs"):
+        tr.move_dataset(src2, dst2, alloc_unit=1 << 20, free_bytes=13 << 20, appledouble=True)
+    assert src2.exists() and not dst2.exists()
+
+
+def test_unconfirmed_device_flush_keeps_the_source_and_a_rerun_finishes(tmp_path, monkeypatch):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1" * 100})
+    before = hs.tree_hash(src).hexdigest
+    committed = []
+    monkeypatch.setattr(tr, "STRICT_DURABILITY", True)
+    monkeypatch.setattr(tr.fsutil, "flush_paths", lambda paths: False)
+    with pytest.raises(tr.NotDurable):
+        tr.move_dataset(src, dst, on_committed=committed.append)
+    assert committed == [] and src.exists() and dst.exists()   # nothing recorded, nothing lost
+    monkeypatch.undo()
+    r = tr.move_dataset(src, dst, on_committed=committed.append)
+    assert r.state == "already_present" and r.content_hash == before
+    assert len(committed) == 1 and not src.exists()
+
+
+def test_dataset_with_a_symlink_is_refused_before_anything_is_copied(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    (tmp_path / "elsewhere").mkdir()
+    (src / "linked").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(tr.Refused, match="symlink"):
+        tr.move_dataset(src, dst)
+    assert (src / "linked").is_symlink() and (src / "a").exists()
+    assert not dst.exists() and not dst.with_name("run1.partial").exists()
+
+
+def test_move_does_not_reread_the_destination_for_its_content_hash(tmp_path, monkeypatch):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1" * 100, "b/c": b"2" * 200})
+    before = hs.tree_hash(src).hexdigest
+    real = tr.hashing.tree_hash
+
+    def no_dst_rehash(root, **k):
+        assert tr.Path(root) != dst, "tree_hash(dst) re-reads the whole dataset from the drive"
+        return real(root, **k)
+
+    monkeypatch.setattr(tr.hashing, "tree_hash", no_dst_rehash)
+    r = tr.move_dataset(src, dst)
+    assert r.state == "moved" and r.content_hash == before
+
+
+def test_a_failed_copy_removes_the_partial_but_a_cancel_keeps_it(tmp_path, monkeypatch):
+    import errno
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1" * 100, "b": b"2" * 100})
+    partial = dst.with_name("run1.partial")
+    real_copy = tr._copy_stream
+
+    def full_disk(s, d):
+        if s.name == "b":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(s, d)
+
+    monkeypatch.setattr(tr, "_copy_stream", full_disk)
+    with pytest.raises(OSError):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert not partial.exists() and not dst.exists() and (src / "b").exists()
+    monkeypatch.undo()
+    with pytest.raises(tr.Cancelled):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False, cancel=lambda: True)
+    assert partial.is_dir() and (partial / tr.JOURNAL_NAME).exists()   # resumable
+    r = tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert r.state == "moved" and not partial.exists() and not src.exists()
+
+
+def test_unreadable_allocation_unit_refuses_the_move(tmp_path, monkeypatch):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+
+    def boom(path):
+        raise OSError("statvfs failed")
+
+    monkeypatch.setattr("lab_storage.drives.alloc_unit", boom)
+    with pytest.raises(tr.Refused, match="allocation unit"):
+        tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert src.exists() and not dst.exists()
+
+
+def test_identical_existing_destination_is_recorded_not_copied(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"same"})
+    _tree(dst, {"a": b"same", "._a": b"sidecar"})
+    r = tr.move_dataset(src, dst)
+    assert r.state == "already_present" and not src.exists()
+
+
+def test_different_existing_destination_stops_with_a_per_file_diff(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"data": b"same", "metadata.json": b"1"})
+    _tree(dst, {"data": b"same", "metadata.json": b"2"})
+    with pytest.raises(tr.ConflictError) as e:
+        tr.move_dataset(src, dst, mutable_paths=("metadata.json",))
+    assert e.value.diff.differ == ["metadata.json"] and e.value.diff.sidecar_only
+    assert "diverged after the move" in str(e.value)
+    assert src.exists() and (dst / "metadata.json").read_bytes() == b"2"
+
+
+def test_case_only_collision_is_refused(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    (tmp_path / "d" / "RUN1").mkdir(parents=True)
+    with pytest.raises(tr.Refused, match="case"):
+        tr.move_dataset(src, dst)
+
+
+def test_failed_commit_keeps_the_source(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+
+    def boom(res):
+        raise RuntimeError("catalog write failed")
+
+    with pytest.raises(RuntimeError):
+        tr.move_dataset(src, dst, on_committed=boom)
+    assert src.exists() and dst.exists()               # two identical copies, nothing lost
+
+
+def test_cleanup_partial_removes_only_journal_owned_staging(tmp_path):
+    ours, theirs = tmp_path / "a.partial", tmp_path / "b.partial"
+    ours.mkdir()
+    (ours / tr.JOURNAL_NAME).write_text("", encoding="utf-8")
+    theirs.mkdir()                                       # another tool's staging dir
+    assert tr.cleanup_partial(tmp_path / "a") is True
+    assert tr.cleanup_partial(tmp_path / "b") is False
+    assert not ours.exists() and theirs.exists()

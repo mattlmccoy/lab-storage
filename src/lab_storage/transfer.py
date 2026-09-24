@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sys
 from contextlib import nullcontext
@@ -20,6 +21,7 @@ from . import fsutil, hashing
 
 JOURNAL_NAME = ".lab-storage-journal"
 CHUNK = hashing.CHUNK
+logger = logging.getLogger(__name__)
 
 
 class Cancelled(RuntimeError):
@@ -172,3 +174,154 @@ def copy_tree(src: Path, dst: Path, *, skip_identical: bool = True,
         if verified_before.get(rel) != digest:
             _append_journal(journal, rel, digest)
     return res
+
+
+class Refused(RuntimeError):
+    """The move was not started; nothing changed."""
+
+
+class VerifyError(RuntimeError):
+    """The copy did not verify; the partial was removed and the source is untouched."""
+
+
+class NotDurable(RuntimeError):
+    """macOS could not confirm the drive flushed its cache; the source was kept and nothing was
+    recorded. Rerunning the move finds the identical destination and finishes."""
+
+
+# Only macOS has a stronger flush than fsync (F_FULLFSYNC); elsewhere fsync + os.sync is the
+# best available, so an unconfirmed strong flush is fatal only on macOS.
+STRICT_DURABILITY = sys.platform == "darwin"
+
+
+class ConflictError(RuntimeError):
+    """The destination already holds this key with different content; both copies kept."""
+
+    def __init__(self, key: str, diff: hashing.Diff):
+        self.key, self.diff = key, diff
+        kind = "only mutable sidecar files differ" if diff.sidecar_only else "data differs"
+        super().__init__(
+            f"{key}: destination already exists and the copies diverged after the move "
+            f"({kind}; differ={diff.differ}, only_source={diff.only_a}, "
+            f"only_destination={diff.only_b}). Resolve with keep=source|destination|both.")
+
+
+@dataclass
+class MoveResult:
+    state: str                 # "moved" | "already_present"
+    key: str
+    content_hash: str
+    n_files: int
+    size_bytes: int
+    copy: CopyResult | None = None
+    # True only when BOTH the copy's flush and the post-rename flush ran F_FULLFSYNC. False is
+    # conservative: on macOS a completed move already passed _require_durable.
+    device_flushed: bool = False
+
+
+def _require_durable(dst: Path, key: str) -> bool:
+    """Flush dst's entries and its parent (where the rename landed) to the device. Raises
+    NotDurable on macOS when F_FULLFSYNC did not run, BEFORE anything is recorded or deleted."""
+    strong = fsutil.flush_paths([dst, dst.parent])
+    if STRICT_DURABILITY and not strong:
+        raise NotDurable(f"{dst.name}: the drive did not confirm a full cache flush; the source "
+                         f"was kept and nothing was recorded. Retry the move for {key}.")
+    return strong
+
+
+def _needed_bytes(src: Path, alloc_unit: int, appledouble: bool) -> int:
+    files = hashing.iter_files(src)
+    n_dirs = 1 + len(_iter_dirs(src))                 # the dataset directory + every subdir
+    sizes = [(src / r).stat().st_size for r in files]
+    # the resume journal lives in the partial: one "<64-hex digest>  <rel>\n" line per file
+    sizes.append(sum(len(r.encode("utf-8")) + 67 for r in files))
+    return fsutil.space_needed(sizes, n_dirs, alloc_unit, appledouble=appledouble)
+
+
+def cleanup_partial(dst: Path) -> bool:
+    """Remove <dst>.partial only if it carries OUR journal (another tool's staging dir on a
+    shared drive is left alone). Returns True when something was removed."""
+    partial = Path(dst).with_name(Path(dst).name + fsutil.PARTIAL_SUFFIX)
+    if partial.is_dir() and (partial / JOURNAL_NAME).exists():
+        fsutil.remove_tree(partial)
+        return True
+    return False
+
+
+def move_dataset(src: Path, dst: Path, *, key: str | None = None,
+                 guard: Callable[[str], str | None] | None = None,
+                 lock: Callable[[str], ContextManager] | None = None,
+                 on_committed: Callable[[MoveResult], None] | None = None,
+                 on_progress: Callable[[int, int], None] | None = None,
+                 cancel: Callable[[], bool] | None = None,
+                 mutable_paths: tuple = (),
+                 alloc_unit: int | None = None, free_bytes: int | None = None,
+                 appledouble: bool | None = None) -> MoveResult:
+    """Move one dataset directory. Source is deleted last, only after verify + rename + the
+    caller's on_committed hook (the catalog update) all succeeded."""
+    src, dst = Path(src), Path(dst)
+    key = key or src.name
+    if guard is not None:
+        reason = guard(key)
+        if reason:
+            raise Refused(reason)
+    with (lock(key) if lock is not None else nullcontext()):
+        try:
+            hashing.iter_files(src)                # exFAT cannot hold symlinks: refuse up front
+        except hashing.SymlinkInDataset as e:
+            raise Refused(f"{key}: contains symlinks ({', '.join(e.paths)}); "
+                          "replace them with real files or remove them first") from e
+        clash = fsutil.casefold_collision(dst.parent, dst.name)
+        if clash:
+            raise Refused(f"{key}: '{clash}' already exists and differs only in case")
+        if dst.exists():
+            a, b = hashing.tree_hash(src), hashing.tree_hash(dst, nocache=True)
+            diff = hashing.diff_trees(a, b, mutable_paths=mutable_paths)
+            if not diff.identical:
+                raise ConflictError(key, diff)
+            res = MoveResult("already_present", key, a.hexdigest, a.n_files, a.size_bytes)
+            res.device_flushed = _require_durable(dst, key)   # an earlier run may not have
+            if on_committed:
+                on_committed(res)
+            fsutil.remove_tree(src)
+            return res
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        from .drives import alloc_unit as _alloc, fs_type_of
+        try:
+            unit = alloc_unit or _alloc(str(dst.parent))
+        except OSError as e:                     # never guess: a guess under-counts space
+            raise Refused(f"{key}: cannot read the destination's allocation unit ({e})") from e
+        free = free_bytes if free_bytes is not None else fsutil.shutil.disk_usage(dst.parent).free
+        if appledouble is None:
+            appledouble = (sys.platform == "darwin"
+                           and fs_type_of(str(dst.parent)) in fsutil.APPLEDOUBLE_FS)
+        need = _needed_bytes(src, unit, appledouble)
+        if need > free:
+            raise Refused(f"{key}: needs {need} bytes on the destination "
+                          f"(allocation unit {unit}), only {free} free")
+        partial = dst.with_name(dst.name + fsutil.PARTIAL_SUFFIX)
+        journal = partial / JOURNAL_NAME
+        try:
+            copy = copy_tree(src, partial, on_progress=on_progress, cancel=cancel,
+                             journal=journal)
+        except Cancelled:
+            raise                                  # keep the partial: a rerun resumes it
+        except Exception:
+            try:
+                cleanup_partial(dst)               # ENOSPC, I/O error, vanished source: no orphan
+            except OSError as e:                   # keep the copy error as the one reported
+                logger.warning("could not remove %s.partial: %s", dst, e)
+            raise
+        if not copy.verified:
+            fsutil.remove_tree(partial)
+            raise VerifyError(f"{key}: " + "; ".join(copy.errors))
+        journal.unlink(missing_ok=True)
+        os.replace(partial, dst)
+        strong = _require_durable(dst, key)        # the rename is durable before anything else
+        th = hashing.TreeHash.from_files(copy.digests)   # verified digests: no 2nd drive read
+        res = MoveResult("moved", key, th.hexdigest, th.n_files, th.size_bytes, copy,
+                         device_flushed=strong and copy.device_flushed)
+        if on_committed:
+            on_committed(res)
+        fsutil.remove_tree(src)
+        return res
