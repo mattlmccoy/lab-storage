@@ -142,3 +142,15 @@ def test_injection_parameters_are_keyword_only():
         params = inspect.signature(fn).parameters
         for n in names:
             assert params[n].kind is inspect.Parameter.KEYWORD_ONLY, (fn.__name__, n)
+
+
+def test_windows_drive_label_comes_from_the_volume_not_the_letter(monkeypatch):
+    """Shape-only: GetVolumeInformationW is not exercised on this machine."""
+    monkeypatch.setenv("SystemDrive", "C:")
+    monkeypatch.setattr(dr, "_windows_volume_label", lambda mount: "FLIR SSD")
+    e = dr.Partition("E:\\", "E:\\", "exFAT", "rw,fixed")
+    found = dr.list_external_drives("win32", parts=[e], usage=_usage, alloc=lambda m: 1_048_576)
+    assert [d.label for d in found] == ["FLIR SSD"]
+    monkeypatch.setattr(dr, "_windows_volume_label", lambda mount: "")
+    found = dr.list_external_drives("win32", parts=[e], usage=_usage, alloc=lambda m: 1_048_576)
+    assert [d.label for d in found] == ["E:"]

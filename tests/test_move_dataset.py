@@ -20,12 +20,12 @@ def test_move_copies_commits_then_deletes_source_in_order(tmp_path):
     _tree(src, {"a": b"1" * 100, "b/c": b"2" * 200})
     before = hs.tree_hash(src).hexdigest
     order = []
-    r = tr.move_dataset(src, dst, on_committed=lambda res: order.append(("commit", src.with_name("run1" + tr.fsutil.DELETING_SUFFIX).exists(), dst.exists())))
+    r = tr.move_dataset(src, dst, on_committed=lambda res: order.append(("commit", tr.fsutil.deleting_path(src).exists(), dst.exists())))
     assert order == [("commit", True, True)]          # the source still exists (renamed out of reach) when the catalog is recorded
     assert r.state == "moved" and r.content_hash == before
     assert not src.exists() and hs.tree_hash(dst).hexdigest == before
     assert not (dst / tr.JOURNAL_NAME).exists()
-    assert not dst.with_name("run1.partial").exists()
+    assert not tr.fsutil.partial_path(dst).exists()
 
 
 def test_guard_refusal_moves_nothing(tmp_path):
@@ -97,7 +97,7 @@ def test_dataset_with_a_symlink_is_refused_before_anything_is_copied(tmp_path):
     with pytest.raises(tr.Refused, match="symlink"):
         tr.move_dataset(src, dst)
     assert (src / "linked").is_symlink() and (src / "a").exists()
-    assert not dst.exists() and not dst.with_name("run1.partial").exists()
+    assert not dst.exists() and not tr.fsutil.partial_path(dst).exists()
 
 
 def test_move_does_not_reread_the_destination_for_its_content_hash(tmp_path, monkeypatch):
@@ -119,7 +119,7 @@ def test_a_failed_copy_removes_the_partial_but_a_cancel_keeps_it(tmp_path, monke
     import errno
     src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
     _tree(src, {"a": b"1" * 100, "b": b"2" * 100})
-    partial = dst.with_name("run1.partial")
+    partial = tr.fsutil.partial_path(dst)
     real_copy = tr._copy_stream
 
     def full_disk(s, d):
@@ -192,7 +192,7 @@ def test_failed_commit_keeps_the_source(tmp_path):
 
 
 def test_cleanup_partial_removes_only_journal_owned_staging(tmp_path):
-    ours, theirs = tmp_path / "a.partial", tmp_path / "b.partial"
+    ours, theirs = tr.fsutil.partial_path(tmp_path / "a"), tmp_path / "b.partial"
     ours.mkdir()
     (ours / tr.JOURNAL_NAME).write_text("", encoding="utf-8")
     theirs.mkdir()                                       # another tool's staging dir
@@ -252,7 +252,7 @@ def test_a_file_added_to_the_source_during_the_copy_stops_the_move(tmp_path):
 def test_a_foreign_staging_folder_is_refused_and_left_alone(tmp_path):
     src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
     _tree(src, {"a": b"1"})
-    foreign = dst.with_name("run1.partial")
+    foreign = tr.fsutil.partial_path(dst)
     _tree(foreign, {"foreign.bin": b"theirs"})
     with pytest.raises(tr.Refused, match="not owned"):
         tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
@@ -266,7 +266,7 @@ def test_a_resumed_partial_drops_files_no_longer_in_the_source(tmp_path):
     _tree(src, {"a": b"1", "gone": b"2", "d/x": b"3"})
     with pytest.raises(tr.Cancelled):
         tr.move_dataset(src, dst, cancel=lambda: True, free_bytes=1 << 30, appledouble=False)
-    partial = dst.with_name("run1.partial")
+    partial = tr.fsutil.partial_path(dst)
     _tree(partial, {"gone": b"2", "old_dir/y": b"4"})  # left by an earlier attempt
     (src / "gone").unlink()
     r = tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
@@ -277,7 +277,7 @@ def test_a_resumed_partial_drops_files_no_longer_in_the_source(tmp_path):
 
 def test_moving_the_destinations_own_staging_folder_is_refused(tmp_path):
     dst = tmp_path / "d" / "run1"
-    src = dst.with_name("run1.partial")
+    src = tr.fsutil.partial_path(dst)
     _tree(src, {"a": b"1", tr.JOURNAL_NAME: b""})
     with pytest.raises(tr.Refused, match="staging"):
         tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
@@ -321,7 +321,7 @@ def test_the_source_is_out_of_reach_while_the_move_commits(tmp_path):
     with pytest.raises(OSError):
         tr.move_dataset(src, dst, on_committed=commit, free_bytes=1 << 30, appledouble=False)
     assert (src / "a").exists()                            # put back: nothing was committed
-    assert not src.with_name("run1" + tr.fsutil.DELETING_SUFFIX).exists()
+    assert not tr.fsutil.deleting_path(src).exists()
 
 
 def test_a_failed_source_removal_after_commit_is_reported_and_finishable(tmp_path, monkeypatch):
@@ -330,7 +330,7 @@ def test_a_failed_source_removal_after_commit_is_reported_and_finishable(tmp_pat
     real = tr.fsutil.remove_tree
 
     def stuck(path, *a, **k):
-        if tr.Path(path).name.endswith(tr.fsutil.DELETING_SUFFIX):
+        if tr.Path(path).name.startswith(tr.fsutil.STAGING_PREFIX + "deleting."):
             raise PermissionError(13, "Permission denied", str(path))
         return real(path, *a, **k)
 
@@ -345,7 +345,8 @@ def test_a_failed_source_removal_after_commit_is_reported_and_finishable(tmp_pat
 
 
 def test_finish_source_removal_refuses_anything_not_in_the_destination(tmp_path):
-    left, dst = tmp_path / "l" / "run1.lab-storage-deleting", tmp_path / "d" / "run1"
+    left = tr.fsutil.deleting_path(tmp_path / "l" / "run1")
+    dst = tmp_path / "d" / "run1"
     _tree(left, {"a": b"1", "only_here": b"unique"})
     _tree(dst, {"a": b"1"})
     with pytest.raises(tr.Refused, match="only_here"):
@@ -356,7 +357,7 @@ def test_finish_source_removal_refuses_anything_not_in_the_destination(tmp_path)
 def test_an_unfinished_removal_blocks_a_new_move_of_the_same_source(tmp_path):
     src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
     _tree(src, {"a": b"1"})
-    _tree(src.with_name("run1" + tr.fsutil.DELETING_SUFFIX), {"a": b"old"})
+    _tree(tr.fsutil.deleting_path(src), {"a": b"old"})
     with pytest.raises(tr.Refused, match="finish_source_removal"):
         tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
     assert not dst.exists() and (src / "a").exists()
@@ -411,7 +412,7 @@ def test_a_missing_source_with_an_existing_destination_is_refused(tmp_path):
 
 
 def test_finish_source_removal_records_the_move_before_deleting(tmp_path):
-    left = tmp_path / "l" / ("run1" + tr.fsutil.DELETING_SUFFIX)
+    left = tr.fsutil.deleting_path(tmp_path / "l" / "run1")
     dst = tmp_path / "d" / "run1"
     _tree(left, {"a": b"1"})
     _tree(dst, {"a": b"1"})
@@ -423,7 +424,7 @@ def test_finish_source_removal_records_the_move_before_deleting(tmp_path):
 
 def test_a_crash_before_the_commit_points_the_rerun_at_the_leftover(tmp_path):
     src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
-    _tree(src.with_name("run1" + tr.fsutil.DELETING_SUFFIX), {"a": b"1"})   # renamed, then crash
+    _tree(tr.fsutil.deleting_path(src), {"a": b"1"})   # renamed, then crash
     _tree(dst, {"a": b"1"})
     with pytest.raises(tr.Refused, match="lab-storage-deleting"):
         tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
@@ -450,6 +451,43 @@ def test_a_source_that_cannot_be_removed_is_refused_before_copying(tmp_path):
     try:
         with pytest.raises(tr.Refused, match="cannot be removed"):
             tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
-        assert not dst.exists() and not dst.with_name("run1.partial").exists()
+        assert not dst.exists() and not tr.fsutil.partial_path(dst).exists()
     finally:
         src.parent.chmod(0o755)
+
+
+def test_staging_folders_are_hidden_from_tool_listings(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1", "b": b"2"})
+    with pytest.raises(tr.Cancelled):
+        tr.move_dataset(src, dst, cancel=lambda: True, free_bytes=1 << 30, appledouble=False)
+    visible = [p.name for p in dst.parent.iterdir() if not p.name.startswith(".")]
+    assert visible == []                                     # what Vention/FLIR list today
+    assert tr.fsutil.partial_path(dst).is_dir()
+
+
+def test_an_old_tools_partial_is_neither_touched_nor_adopted(tmp_path):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    _tree(dst.with_name("run1.partial"), {"theirs.bin": b"old vention move"})
+    r = tr.move_dataset(src, dst, free_bytes=1 << 30, appledouble=False)
+    assert r.state == "moved" and not (dst / "theirs.bin").exists()
+    assert (dst.with_name("run1.partial") / "theirs.bin").exists()
+
+
+def test_a_source_held_open_is_refused_with_a_clear_message(tmp_path, monkeypatch):
+    src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
+    _tree(src, {"a": b"1"})
+    committed = []
+    real = tr.fsutil.replace
+
+    def held(s, d):
+        if tr.Path(s) == src:
+            raise PermissionError(32, "being used by another process", str(s))
+        return real(s, d)
+
+    monkeypatch.setattr(tr.fsutil, "replace", held)
+    with pytest.raises(tr.Refused, match="open"):
+        tr.move_dataset(src, dst, on_committed=committed.append,
+                        free_bytes=1 << 30, appledouble=False)
+    assert (src / "a").exists() and committed == [] and (dst / "a").exists()

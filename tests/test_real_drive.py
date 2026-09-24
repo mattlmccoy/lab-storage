@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from lab_storage import fsutil
 from lab_storage import hashing as hs
 from lab_storage import transfer as tr
 
@@ -41,7 +42,7 @@ def test_round_trip_on_a_real_drive(tmp_path):
         back = tr.move_dataset(area / "run1", src)
         assert back.state == "moved" and hs.tree_hash(src).hexdigest == before
         assert (src / "empty").is_dir()
-        assert not [p for p in area.rglob("*") if p.name.endswith((".partial", ".part"))]
+        assert not [p for p in area.rglob("*") if fsutil.is_staging(p.name)]
     finally:
         if area.exists():
             from lab_storage.fsutil import remove_tree

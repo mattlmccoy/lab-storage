@@ -115,7 +115,25 @@ def fs_type_of(path: str, *, parts: Iterable[Partition] | None = None,
     return fs
 
 
-def _label(mount: str) -> str:
+def _windows_volume_label(mount: str) -> str:
+    """Volume label via GetVolumeInformationW; "" if unavailable."""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(261)
+        ok = ctypes.windll.kernel32.GetVolumeInformationW(
+            ctypes.c_wchar_p(mount), buf, len(buf), None, None, None, None, 0)
+        return buf.value if ok else ""
+    except (AttributeError, OSError):
+        return ""
+
+
+def _label(mount: str, platform: str) -> str:
+    if platform == "win32":
+        label = _windows_volume_label(mount)
+        # PureWindowsPath, not Path: mount is a Windows-style string even when this process
+        # itself runs on macOS/Linux (the "shape-only" Windows tests), so the host's native
+        # pathlib must not be used to parse it.
+        return label or PureWindowsPath(mount).drive or mount
     name = Path(mount).name
     if name:
         return name
@@ -140,7 +158,7 @@ def list_external_drives(platform: str | None = None, *,
         except OSError as e:                       # ejected mid-listing, or unreadable
             logger.warning("skipping drive %s: %s", p.mountpoint, e)
             continue
-        out.append(Drive(label=_label(p.mountpoint), mount=p.mountpoint, fs_type=p.fstype,
-                         total_bytes=int(total), free_bytes=int(free),
+        out.append(Drive(label=_label(p.mountpoint, platform), mount=p.mountpoint,
+                         fs_type=p.fstype, total_bytes=int(total), free_bytes=int(free),
                          alloc_unit_bytes=unit))
     return out

@@ -5,18 +5,21 @@ interface, HEATR). Pure Python 3.11+ (standard library + psutil); each tool keep
 routes, UI and dataset format.
 
 Install (pinned): `uv add "lab-storage @ git+https://github.com/mattlmccoy/lab-storage@v0.1.0"`
+Adopting projects need `requires-python` with a floor of 3.11 or higher (uv resolves across the
+whole range).
 
 ## Safety rules
 - The source is deleted last. Before that: every file is copied with a streamed SHA-256, the
   device is flushed, each file is evicted from the page cache and re-read from the device and
   compared, the copy is renamed into place and flushed again; then the source is renamed out of
-  reach (`<name>.lab-storage-deleting`), re-checked unchanged, and the tool's catalog update
+  reach (`.lab-storage-deleting.<name>`), re-checked unchanged, and the tool's catalog update
   (`on_committed`) runs. Only then is the source deleted.
 - A move refuses, before copying: a source that is missing or not a real folder (e.g. an
   unplugged drive), or that could not be removed afterwards (a mount point, a read-only parent);
   overlapping paths (same folder, a symlink alias, one inside the other); datasets containing
   symlinks (exFAT cannot store them); names that differ only in case or Unicode normalization
-  (exFAT cannot keep them apart); and a `<name>.partial` staging folder it does not own.
+  (exFAT cannot keep them apart); and a `.lab-storage-partial.<name>` staging folder it does not
+  own.
 - A source that changes before the commit raises `SourceChanged`: both copies are kept and
   nothing is recorded. A file deleted from the source mid-copy fails the move with an `OSError`
   and the same guarantee.
@@ -26,11 +29,17 @@ Install (pinned): `uv add "lab-storage @ git+https://github.com/mattlmccoy/lab-s
   only if both copies still match what the user saw, and an interrupted earlier resolution is
   rolled back first. `copy_tree` likewise never overwrites a differing file unless
   `overwrite=True`.
-- If the copy is verified but the source is left over (`<name>.lab-storage-deleting`), because
+- If the copy is verified but the source is left over (`.lab-storage-deleting.<name>`), because
   its removal failed or the process died before or after the commit, `SourceNotRemoved`
   (`.committed` says whether `on_committed` ran) or a rerun's `Refused` names it. Finish with
   `finish_source_removal(leftover, dst, on_committed=record)`: it records the move (idempotent)
   and then deletes the leftover only if every file in it is byte-identical on the destination.
+- Every staging folder is hidden (`.lab-storage-partial.<name>`, `.lab-storage-replaced.<name>`,
+  `.lab-storage-deleting.<name>`), so tools that list non-dot folders never show one as a
+  dataset, even before they upgrade. Another tool's `<name>.partial` is never touched or adopted.
+- On Windows, a rename that fails because another process briefly holds a file open is retried
+  (up to about 4 s); if the source still cannot be moved aside, the move is refused with "close the
+  run in any viewer and retry" -- the verified copy is kept, nothing is recorded.
 - One marker per drive (`.lab-storage.json`), written only by write operations, never by a scan,
   never on a read-only mount; a corrupt marker is refused, never replaced.
 - A tool folder on a drive with no marker is a legacy library and stays visible.
@@ -41,8 +50,9 @@ Install (pinned): `uv add "lab-storage @ git+https://github.com/mattlmccoy/lab-s
   counting one unit per directory and, on exFAT/FAT under macOS, one per `._` sidecar. An
   unreadable allocation unit refuses the move rather than guessing.
 - Cleanup only removes staging this library created. `find_leftovers(folder)` lists journal-owned
-  `<name>.partial` staging, `<name>.replaced.partial` asides (the PREVIOUS destination from an
-  interrupted keep=source) and `<name>.lab-storage-deleting` sources whose removal did not finish.
+  `.lab-storage-partial.<name>` staging, `.lab-storage-replaced.<name>` asides (the PREVIOUS
+  destination from an interrupted keep=source) and `.lab-storage-deleting.<name>` sources whose
+  removal did not finish.
 
 ## Adapter pattern (the tested example is `tests/test_adapter_example.py`)
 ```python
@@ -61,7 +71,7 @@ def offload(key):
 - On `ConflictError e`, show `e.diff` to the user, then call
   `resolve_conflict(src, dst, keep=..., expected=e.expected, on_committed=record)` -- with the
   same catalog callback, or `keep="destination"` leaves a stale local location in the catalog.
-- On `SourceNotRemoved e` (or a rerun refusing because of a `.lab-storage-deleting` leftover),
+- On `SourceNotRemoved e` (or a rerun refusing because of a `.lab-storage-deleting.<name>` leftover),
   call `finish_source_removal(e.remaining, dst, key=key, on_committed=record)` while holding the
   tool's own `lock(key)` (it takes no lock of its own).
 
@@ -70,7 +80,8 @@ def offload(key):
   `Catalog.transaction(path)` (locked read-modify-write, durable save, nothing written if the
   body raises; creates the folder on first use). `record_move` keeps every other location, e.g.
   an offline drive's copy. `on_drive()` returns `None` for a drive the catalog has never seen --
-  unknown is not empty.
+  unknown is not empty. The catalog is per machine: a drive's datasets are listed offline only
+  on the machine that moved them.
 - **Jobs:** keep the jobs file on a local disk. The store that calls `start()`/`resume()` owns
   the job (an OS lock) until `finish()`; every other store is an observer that can read and
   `request_cancel()`. A job whose owner crashed reads `interrupted` in any store, with the last
@@ -98,6 +109,9 @@ intact), `NotDurable` and `SourceChanged` (both copies kept, nothing recorded), 
 - Windows paths (cluster size via GetDiskFreeSpaceW, the msvcrt locks) are untested on a real
   Windows machine; page-cache eviction is unavailable there, so `verified_from_cache` is
   reported True.
+- On Windows a drive without a marker is keyed by its label (the volume serial differs from the
+  macOS VolumeUUID of the same drive, which would flag a false clone); adopt it with
+  ensure_marker to key it by drive_id.
 
 ## Modules
 `drives`, `identity`, `hashing`, `transfer`, `catalog`, `jobs`, `fsutil`.

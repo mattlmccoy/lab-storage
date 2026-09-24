@@ -28,7 +28,7 @@ def _conflict(src, dst):
 
 
 def _aside(dst):
-    return dst.with_name(dst.name + tr.REPLACED_SUFFIX + tr.fsutil.PARTIAL_SUFFIX)
+    return tr.fsutil.aside_path(dst)
 
 
 def test_conflict_error_carries_both_hashes(tmp_path):
@@ -193,11 +193,13 @@ def test_an_aside_next_to_a_destination_with_unique_content_is_refused(tmp_path)
 
 def test_find_leftovers_lists_owned_staging_and_asides_only(tmp_path):
     area = tmp_path / "d"
-    _tree(area / "run1.partial", {tr.JOURNAL_NAME: b""})          # ours
-    _tree(area / "run2.replaced.partial", {"m.json": b"old"})     # ours (aside)
+    ours_partial = tr.fsutil.partial_path(area / "run1")
+    ours_aside = tr.fsutil.aside_path(area / "run2")
+    _tree(ours_partial, {tr.JOURNAL_NAME: b""})                    # ours
+    _tree(ours_aside, {"m.json": b"old"})                          # ours (aside)
     _tree(area / "run3.partial", {"x": b"theirs"})                # another tool's
     _tree(area / "run4", {"x": b"a dataset"})
-    assert [p.name for p in tr.find_leftovers(area)] == ["run1.partial", "run2.replaced.partial"]
+    assert [p.name for p in tr.find_leftovers(area)] == [ours_partial.name, ours_aside.name]
 
 
 def test_resolve_with_the_source_gone_is_refused(tmp_path):

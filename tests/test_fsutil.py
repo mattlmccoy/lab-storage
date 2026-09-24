@@ -207,8 +207,43 @@ def test_is_read_only_raises_for_a_missing_path(tmp_path):
         fs.is_read_only(tmp_path / "missing")
 
 
-def test_the_deleting_suffix_is_staging_not_a_dataset():
-    assert fs.is_staging("run1" + fs.DELETING_SUFFIX) and not fs.listable("run1.lab-storage-deleting")
+def test_staging_names_are_hidden_and_never_look_like_appledouble(tmp_path):
+    for ds in (tmp_path / "run1", tmp_path / "_archive"):
+        for p in (fs.partial_path(ds), fs.aside_path(ds), fs.deleting_path(ds)):
+            assert p.parent == ds.parent
+            assert p.name.startswith(".lab-storage-") and not p.name.startswith("._")
+            assert fs.is_staging(p.name) and not fs.listable(p.name) and not fs.is_junk(p.name)
+    assert fs.staging_of(fs.deleting_path(tmp_path / "run1").name) == ("deleting", "run1")
+    assert fs.staging_of(".lab-storage-journal") is None
+    assert fs.is_staging("run1.partial")                   # other tools' partials stay hidden
+
+
+def test_replace_retries_a_briefly_held_file_on_windows(tmp_path, monkeypatch):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    real, calls = fs.os.replace, {"n": 0}
+
+    def held_twice(s, d):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(13, "The process cannot access the file", str(s))
+        return real(s, d)
+
+    monkeypatch.setattr(fs.os, "replace", held_twice)
+    monkeypatch.setattr(fs, "_ON_WINDOWS", True)
+    monkeypatch.setattr(fs, "_RETRY_DELAYS", (0, 0, 0))
+    fs.replace(a, b)
+    assert b.is_dir() and calls["n"] == 3
+
+
+def test_replace_does_not_retry_elsewhere(tmp_path, monkeypatch):
+    def held(s, d):
+        raise PermissionError(13, "denied", str(s))
+
+    monkeypatch.setattr(fs.os, "replace", held)
+    monkeypatch.setattr(fs, "_ON_WINDOWS", False)
+    with pytest.raises(PermissionError):
+        fs.replace(tmp_path / "a", tmp_path / "b")
 
 
 def test_remove_tree_survives_any_number_of_vanishing_sidecars(tmp_path, monkeypatch):

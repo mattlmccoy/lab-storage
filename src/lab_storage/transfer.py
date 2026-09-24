@@ -1,9 +1,10 @@
 """Verified copy and move of a dataset directory.
 
-Order for a move (spec §4): guard -> free space -> copy into <dst>.partial hashing while
-streaming -> fsync every written file and directory, then flush the device -> re-read every written file bypassing the page cache and compare
--> os.replace(partial, dst) -> caller's on_committed (catalog) -> delete the source.
-A failure before os.replace leaves the source untouched.
+Order for a move (spec §4): guard -> free space -> copy into .lab-storage-partial.<dst> hashing
+while streaming -> fsync every written file and directory, then flush the device -> re-read every
+written file bypassing the page cache and compare -> replace(partial, dst) -> caller's
+on_committed (catalog) -> delete the source.
+A failure before the replace into dst leaves the source untouched.
 """
 from __future__ import annotations
 
@@ -154,7 +155,7 @@ def copy_tree(src: Path, dst: Path, *, skip_identical: bool = True, overwrite: b
         part = d.with_name(d.name + fsutil.PART_SUFFIX)
         try:
             expected[rel] = _copy_stream(s, part)
-            os.replace(part, d)
+            fsutil.replace(part, d)
         except BaseException:
             part.unlink(missing_ok=True)
             raise
@@ -206,7 +207,7 @@ class SourceChanged(RuntimeError):
 
 class SourceNotRemoved(RuntimeError):
     """The copy is verified and durable, but the source is left over at `remaining`
-    (<name>.lab-storage-deleting). `committed` says whether on_committed ran. Either way, finish
+    (.lab-storage-deleting.<name>). `committed` says whether on_committed ran. Either way, finish
     with finish_source_removal(remaining, dst, on_committed=...): it records the move (idempotent)
     and then deletes the leftover only if every file in it is identical on the destination."""
 
@@ -222,7 +223,6 @@ class SourceNotRemoved(RuntimeError):
 # Only macOS has a stronger flush than fsync (F_FULLFSYNC); elsewhere fsync + os.sync is the
 # best available, so an unconfirmed strong flush is fatal only on macOS.
 STRICT_DURABILITY = sys.platform == "darwin"
-REPLACED_SUFFIX = ".replaced"
 
 
 class ConflictError(RuntimeError):
@@ -289,8 +289,7 @@ def _overlap(src: Path, dst: Path) -> str | None:
         return "destination is inside the source"
     if a.startswith(b.rstrip(os.sep) + os.sep):
         return "source is inside the destination"
-    staging = {_canon(dst.with_name(dst.name + fsutil.PARTIAL_SUFFIX)),
-               _canon(dst.with_name(dst.name + REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX))}
+    staging = {_canon(fsutil.partial_path(dst)), _canon(fsutil.aside_path(dst))}
     if a in staging:
         return "source is the destination's own staging folder"
     return None
@@ -325,7 +324,7 @@ def _prune_partial(partial: Path, src: Path) -> None:
 
 
 def _require_real_folder(src: Path, key: str) -> None:
-    doomed = src.with_name(src.name + fsutil.DELETING_SUFFIX)
+    doomed = fsutil.deleting_path(src)
     if doomed.exists():
         raise Refused(f"{key}: {doomed} is left from an earlier move interrupted after its copy "
                       "was verified; finish it with finish_source_removal(remaining, dst, "
@@ -367,8 +366,13 @@ def _commit_then_remove_source(src: Path, dst: Path, before: tuple, res: "MoveRe
     """Take the source out of reach (rename), prove it unchanged, commit, then delete it.
     A tool writing into src after this point fails instead of losing the write (review I3).
     If the check or the commit fails, the source is renamed back and nothing is recorded."""
-    doomed = src.with_name(src.name + fsutil.DELETING_SUFFIX)
-    os.replace(src, doomed)
+    doomed = fsutil.deleting_path(src)
+    try:
+        fsutil.replace(src, doomed)
+    except OSError as e:
+        raise Refused(f"{key}: the source could not be taken out of reach ({e}); a file in it "
+                      "may be open -- close the run in any viewer and retry. The verified copy "
+                      f"at {dst} is kept and nothing was recorded.") from e
     try:
         if _snapshot(doomed) != before:
             raise SourceChanged(f"{key}: the source changed during the move; both copies were "
@@ -377,7 +381,7 @@ def _commit_then_remove_source(src: Path, dst: Path, before: tuple, res: "MoveRe
             on_committed(res)
     except BaseException as original:
         try:
-            os.replace(doomed, src)
+            fsutil.replace(doomed, src)
         except OSError as e:                     # e.g. the tool recreated a non-empty src
             raise SourceNotRemoved(res, doomed, e, committed=False) from original
         raise
@@ -397,7 +401,7 @@ def finish_source_removal(remaining: Path, dst: Path, *, key: str | None = None,
     remaining, dst = Path(remaining), Path(dst)
     if not remaining.exists():
         return
-    key = key or remaining.name.removesuffix(fsutil.DELETING_SUFFIX)
+    key = key or (fsutil.staging_of(remaining.name) or ("", remaining.name))[1]
     a, b = hashing.tree_hash(remaining), hashing.tree_hash(dst, nocache=True)
     extra = sorted(r for r, v in a.files.items() if b.files.get(r) != v)
     if extra:
@@ -411,9 +415,9 @@ def finish_source_removal(remaining: Path, dst: Path, *, key: str | None = None,
 
 
 def cleanup_partial(dst: Path) -> bool:
-    """Remove <dst>.partial only if it carries OUR journal (another tool's staging dir on a
-    shared drive is left alone). Returns True when something was removed."""
-    partial = Path(dst).with_name(Path(dst).name + fsutil.PARTIAL_SUFFIX)
+    """Remove .lab-storage-partial.<dst> only if it carries OUR journal (another tool's staging
+    dir on a shared drive is left alone). Returns True when something was removed."""
+    partial = fsutil.partial_path(dst)
     if partial.is_dir() and (partial / JOURNAL_NAME).exists():
         fsutil.remove_tree(partial)
         return True
@@ -456,7 +460,7 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
             res.device_flushed = _require_durable(dst, key)   # an earlier run may not have
             return _commit_then_remove_source(src, dst, before, res, key, on_committed)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        partial = dst.with_name(dst.name + fsutil.PARTIAL_SUFFIX)
+        partial = fsutil.partial_path(dst)
         journal = partial / JOURNAL_NAME
         if partial.exists():
             if not journal.exists():
@@ -490,7 +494,7 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
         if not copy.verified:
             fsutil.remove_tree(partial)
             raise VerifyError(f"{key}: " + "; ".join(copy.errors))
-        os.replace(partial, dst)
+        fsutil.replace(partial, dst)
         (dst / JOURNAL_NAME).unlink(missing_ok=True)   # after the rename: a failed rename
         strong = _require_durable(dst, key)            # still leaves an owned partial
         th = hashing.TreeHash.from_files(copy.digests)   # verified digests: no 2nd drive read
@@ -500,19 +504,20 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
 
 
 def find_leftovers(folder: Path) -> list[Path]:
-    """This library's hidden folders in `folder`: journal-owned `<name>.partial` staging,
-    `<name>.replaced.partial` asides from an interrupted keep=source (they hold the PREVIOUS
-    destination), and `<name>.lab-storage-deleting` sources whose removal did not finish. For
-    display and cleanup; another tool's `.partial` (no journal) is never listed."""
+    """This library's hidden folders in `folder`: journal-owned `.lab-storage-partial.<name>`
+    staging, `.lab-storage-replaced.<name>` asides from an interrupted keep=source (they hold the
+    PREVIOUS destination), and `.lab-storage-deleting.<name>` sources whose removal did not
+    finish. For display and cleanup; another tool's `.partial` (no journal) is never listed."""
     out = []
     for p in sorted(Path(folder).iterdir()):
         if not p.is_dir():
             continue
-        if p.name.endswith(REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX):
+        kind = fsutil.staging_of(p.name)
+        if kind is None:
+            continue
+        if kind[0] in ("replaced", "deleting"):
             out.append(p)
-        elif p.name.endswith(fsutil.DELETING_SUFFIX):
-            out.append(p)
-        elif p.name.endswith(fsutil.PARTIAL_SUFFIX) and (p / JOURNAL_NAME).exists():
+        elif kind[0] == "partial" and (p / JOURNAL_NAME).exists():
             out.append(p)
     return out
 
@@ -530,7 +535,7 @@ def _roll_back_interrupted_swap(src: Path, dst: Path, aside: Path, key: str) -> 
                           f"interrupted keep=source, and {dst.name} has content not in the "
                           "source; resolve by hand")
         fsutil.remove_tree(dst)
-    os.replace(aside, dst)
+    fsutil.replace(aside, dst)
 
 
 def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
@@ -570,7 +575,7 @@ def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
         if why:
             raise Refused(f"{key}: {why}; refusing (it would delete the only copy)")
         _require_real_folder(src, key)
-        aside = dst.with_name(dst.name + REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX)
+        aside = fsutil.aside_path(dst)
         _roll_back_interrupted_swap(src, dst, aside, key)
         if not dst.exists():
             raise Refused(f"{key}: the destination is gone; nothing to resolve")
@@ -584,14 +589,14 @@ def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
             res.device_flushed = _require_durable(dst, key)
             return _commit_then_remove_source(src, dst, before, res, key, on_committed)
         _require_unchanged(src, before, key)
-        os.replace(dst, aside)                   # old copy kept until the new one is committed
+        fsutil.replace(dst, aside)                   # old copy kept until the new one is committed
         try:
             res = move_dataset(src, dst, key=key, on_committed=on_committed,
                                on_progress=on_progress, cancel=cancel, alloc_unit=alloc_unit,
                                free_bytes=free_bytes, appledouble=appledouble)
         except BaseException:
             if not dst.exists() and aside.exists():
-                os.replace(aside, dst)           # the new copy never landed: put the old back
+                fsutil.replace(aside, dst)           # the new copy never landed: put the old back
             raise
         try:
             fsutil.remove_tree(aside)

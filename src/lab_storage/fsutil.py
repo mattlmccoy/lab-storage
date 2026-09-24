@@ -26,9 +26,12 @@ JUNK_NAMES = frozenset({".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd"
                         ".lab-storage-journal"})  # lab-storage's own resume journal
 JUNK_NAMES_ANY_CASE = frozenset({"thumbs.db", "desktop.ini"})     # Windows Explorer
 APPLEDOUBLE_FS = frozenset({"exfat", "msdos", "vfat", "fat", "fat16", "fat32"})
-PARTIAL_SUFFIX = ".partial"   # a dataset directory still being written
+PARTIAL_SUFFIX = ".partial"   # a dataset directory still being written (also other tools' own)
 PART_SUFFIX = ".part"         # a single file still being written
-DELETING_SUFFIX = ".lab-storage-deleting"   # a moved dataset's source, being removed
+STAGING_PREFIX = ".lab-storage-"    # hidden from every tool listing; never "._" (AppleDouble)
+_STAGING_KINDS = ("partial", "replaced", "deleting")
+_ON_WINDOWS = os.name == "nt"
+_RETRY_DELAYS = (0.1, 0.25, 0.5, 1.0, 2.0)
 
 
 def is_junk(name: str) -> bool:
@@ -38,8 +41,44 @@ def is_junk(name: str) -> bool:
             or name.casefold() in JUNK_NAMES_ANY_CASE)
 
 
+def partial_path(dataset: Path) -> Path:
+    """Where a dataset is copied before it is renamed into place."""
+    return Path(dataset).with_name(f"{STAGING_PREFIX}partial.{Path(dataset).name}")
+
+
+def aside_path(dataset: Path) -> Path:
+    """Where the previous destination waits during resolve_conflict(keep='source')."""
+    return Path(dataset).with_name(f"{STAGING_PREFIX}replaced.{Path(dataset).name}")
+
+
+def deleting_path(dataset: Path) -> Path:
+    """Where a moved dataset's source waits between the commit and its deletion."""
+    return Path(dataset).with_name(f"{STAGING_PREFIX}deleting.{Path(dataset).name}")
+
+
+def staging_of(name: str) -> tuple[str, str] | None:
+    """(kind, dataset name) for one of this library's staging folders, else None."""
+    if not name.startswith(STAGING_PREFIX):
+        return None
+    kind, sep, dataset = name[len(STAGING_PREFIX):].partition(".")
+    return (kind, dataset) if sep and kind in _STAGING_KINDS and dataset else None
+
+
+def replace(src: Path, dst: Path) -> None:
+    """os.replace, retried on Windows while another process briefly holds a file open
+    (Defender, Search indexing, a viewer): PermissionError / WinError 5 or 32."""
+    delays = _RETRY_DELAYS if _ON_WINDOWS else ()
+    for delay in delays:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
 def is_staging(name: str) -> bool:
-    return name.endswith((PARTIAL_SUFFIX, PART_SUFFIX, DELETING_SUFFIX))
+    return name.endswith((PARTIAL_SUFFIX, PART_SUFFIX)) or staging_of(name) is not None
 
 
 def listable(name: str) -> bool:
@@ -162,7 +201,7 @@ def atomic_write_json(path: Path, data: Any, *, durable: bool = False) -> None:
                 _full_fsync_fd(f.fileno())
             else:
                 os.fsync(f.fileno())
-        os.replace(tmp, path)
+        replace(tmp, path)
         if durable:
             flush_paths([path, path.parent])   # the rename reaches the drive, not just its cache
     except BaseException:
@@ -210,7 +249,8 @@ def remove_tree(path: Path, retries: int = 5, *, missing_ok: bool = True) -> Non
                 break
         except OSError as e:
             last = e
-            if e.errno not in (errno.ENOENT, errno.ENOTEMPTY) or attempt == retries - 1:
+            if not (e.errno in (errno.ENOENT, errno.ENOTEMPTY)
+                    or (_ON_WINDOWS and isinstance(e, PermissionError))) or attempt == retries - 1:
                 raise
         time.sleep(0.05 * (attempt + 1))
     if path.exists():
