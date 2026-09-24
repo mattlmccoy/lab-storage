@@ -4,8 +4,9 @@ Rules (FLIR + Vention reviews, 2026-09-23):
 - a drive with tool folders but no marker is LEGACY: visible, keyed by volume UUID or label;
 - identify() never writes; the marker is written only by ensure_marker(), called from a write
   operation (register / move / copy), never on a read-only mount;
-- concurrent updaters take an O_EXCL lock, re-read, merge their own `tools` entry, write, and
-  re-read to confirm (no lost updates);
+- concurrent updaters take an OS advisory lock (flock / msvcrt) on `.lab-storage.lock`, which is
+  never deleted; they re-read, merge their own `tools` entry, write, and re-read to confirm (no
+  lost updates);
 - a marker that exists but does not parse is refused, never replaced (a new drive_id would
   orphan every tool's catalog entries);
 - a marker whose volume_uuid disagrees with the mounted volume is flagged (cloned drive).
@@ -13,6 +14,7 @@ Rules (FLIR + Vention reviews, 2026-09-23):
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import json
 import os
 import plistlib
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -29,7 +32,6 @@ from . import fsutil
 MARKER_NAME = ".lab-storage.json"
 LOCK_NAME = ".lab-storage.lock"
 SCHEMA = 1
-STALE_LOCK_S = 60.0
 
 
 class MarkerError(RuntimeError):
@@ -47,23 +49,29 @@ class DriveIdentity:
 
 
 def volume_uuid(mount: str | os.PathLike, run=subprocess.run) -> str | None:
-    """macOS volume UUID via diskutil; None elsewhere or on any failure."""
+    """macOS volume UUID via diskutil; None elsewhere or on ANY failure (never raises)."""
     if sys.platform != "darwin":
         return None
     try:
         out = run(["diskutil", "info", "-plist", str(mount)], capture_output=True, timeout=10,
                   check=True).stdout
-        return plistlib.loads(out).get("VolumeUUID")
-    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError):
-        return None
+        info = plistlib.loads(out)
+    except Exception:                        # noqa: BLE001 -- ExpatError, InvalidFileException,
+        return None                          # timeouts, a missing diskutil: all mean "unknown"
+    value = info.get("VolumeUUID") if isinstance(info, dict) else None
+    return value if isinstance(value, str) and value else None
 
 
 def read_marker(mount: str | os.PathLike) -> dict | None:
+    """The parsed marker, None if absent. Anything else unreadable or malformed raises
+    MarkerError and is never replaced. A UTF-8 byte-order mark (PowerShell 5) is accepted."""
     p = Path(mount) / MARKER_NAME
     try:
-        raw = p.read_text(encoding="utf-8")
+        raw = p.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return None
+    except (OSError, UnicodeDecodeError) as e:
+        raise MarkerError(f"{p} cannot be read ({e}); refusing to replace it") from e
     try:
         m = json.loads(raw)
     except json.JSONDecodeError as e:
@@ -71,6 +79,10 @@ def read_marker(mount: str | os.PathLike) -> dict | None:
     if not (isinstance(m, dict) and m.get("schema") == SCHEMA and isinstance(m.get("drive_id"), str)
             and isinstance(m.get("tools"), dict)):
         raise MarkerError(f"{p} has an unexpected shape; refusing to replace it")
+    try:
+        uuid.UUID(m["drive_id"])
+    except ValueError as e:
+        raise MarkerError(f"{p} has an invalid drive_id {m['drive_id']!r}; refusing to replace it") from e
     return m
 
 
@@ -87,24 +99,51 @@ def identify(mount: str | os.PathLike, label: str, *,
                          clone_suspect=clone)
 
 
-def _acquire(lock: Path, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            return
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > STALE_LOCK_S:
-                    lock.unlink()
-                    continue
-            except FileNotFoundError:
-                continue
+def _try_lock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as e:
+        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK):
+            return False
+        raise MarkerError(f"cannot lock the marker ({e})") from e
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _locked(lock: Path, timeout: float):
+    """Exclusive OS advisory lock on `lock`. The file is NEVER deleted: unlinking a locked file
+    lets a second writer lock a fresh inode. A crashed holder or a yanked drive releases the
+    lock with the process or mount, so no staleness heuristic is needed."""
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        deadline = time.monotonic() + timeout
+        while not _try_lock(fd):
             if time.monotonic() > deadline:
-                raise MarkerError(f"timed out waiting for {lock}")
+                raise MarkerError(f"timed out after {timeout}s waiting for {lock} "
+                                  "(another tool is updating the marker)")
             time.sleep(0.02)
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def ensure_marker(mount: str | os.PathLike, tool: str, folder: str, *, label: str,
@@ -114,22 +153,20 @@ def ensure_marker(mount: str | os.PathLike, tool: str, folder: str, *, label: st
     mount = Path(mount)
     if fsutil.is_read_only(mount):
         raise MarkerError(f"{mount} is read-only; not writing a marker")
-    lock = mount / LOCK_NAME
-    _acquire(lock, timeout)
-    try:
+    with _locked(mount / LOCK_NAME, timeout):
         m = read_marker(mount)
         if m is None:
             m = {"schema": SCHEMA, "drive_id": str(uuid.uuid4()),
                  "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
                  "label_at_creation": label, "volume_uuid": uuid_fn(str(mount)), "tools": {}}
+        elif not m.get("volume_uuid"):
+            m["volume_uuid"] = uuid_fn(str(mount))      # created on Windows / diskutil failed
+        before = set(m["tools"])
         m["tools"][tool] = {"folder": folder}
         fsutil.atomic_write_json(mount / MARKER_NAME, m, durable=True)
         confirmed = read_marker(mount)
-        if confirmed is None or confirmed["tools"].get(tool) != {"folder": folder}:
+        if (confirmed is None or confirmed["drive_id"] != m["drive_id"]
+                or confirmed["tools"].get(tool) != {"folder": folder}
+                or not before <= set(confirmed["tools"])):
             raise MarkerError("marker write was not confirmed on re-read")
         return confirmed
-    finally:
-        try:
-            lock.unlink()
-        except FileNotFoundError:
-            pass
