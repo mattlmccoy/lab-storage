@@ -1,5 +1,8 @@
 import hashlib
 import os
+import sys
+
+import pytest
 
 from lab_storage import hashing as hs
 
@@ -50,3 +53,53 @@ def test_sidecar_only_difference(tmp_path):
     _tree(b, {"data.npz": b"same", "labels.json": b"[\"star\"]"})
     d = hs.diff_trees(hs.tree_hash(a), hs.tree_hash(b), mutable_paths=("labels.json",))
     assert d.sidecar_only and not d.identical
+
+
+def test_nfc_and_nfd_names_hash_the_same(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _tree(a, {"café.txt": b"x"})            # NFC, as APFS keeps it
+    _tree(b, {"café.txt": b"x"})           # NFD, as exFAT lists it
+    ha, hb = hs.tree_hash(a), hs.tree_hash(b)
+    assert ha.hexdigest == hb.hexdigest
+    assert list(ha.files) == ["café.txt"] and list(hb.files) == ["café.txt"]
+
+
+def test_symlinked_directory_is_reported(tmp_path):
+    _tree(tmp_path / "ds", {"a": b"1"})
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "ds" / "linked").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(hs.SymlinkInDataset) as e:
+        hs.iter_files(tmp_path / "ds")
+    assert e.value.paths == ["linked"]
+
+
+def test_symlinked_and_dangling_files_are_reported(tmp_path):
+    _tree(tmp_path / "ds", {"a": b"1"})
+    (tmp_path / "ds" / "f").symlink_to(tmp_path / "ds" / "a")
+    (tmp_path / "ds" / "dead").symlink_to(tmp_path / "missing")
+    with pytest.raises(hs.SymlinkInDataset) as e:
+        hs.tree_hash(tmp_path / "ds")
+    assert e.value.paths == ["dead", "f"]
+
+
+def test_mutable_file_present_on_one_side_only_is_sidecar_only(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _tree(a, {"data.npz": b"same"})
+    _tree(b, {"data.npz": b"same", "labels.json": b"[\"star\"]"})
+    d = hs.diff_trees(hs.tree_hash(a), hs.tree_hash(b), mutable_paths=("labels.json",))
+    assert d.only_b == ["labels.json"] and d.sidecar_only and not d.identical
+
+
+def test_from_files_reproduces_the_tree_digest(tmp_path):
+    _tree(tmp_path, {"x": b"1", "y/z": b"22", "café": b"333"})
+    th = hs.tree_hash(tmp_path)
+    again = hs.TreeHash.from_files(th.files)
+    assert again.hexdigest == th.hexdigest
+    assert (again.n_files, again.size_bytes) == (3, 6)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="F_NOCACHE is macOS-only")
+def test_tree_hash_records_no_cache_mode(tmp_path):
+    _tree(tmp_path, {"x": b"1"})
+    assert hs.tree_hash(tmp_path, nocache=True).bypassed is True
+    assert hs.tree_hash(tmp_path).bypassed is False

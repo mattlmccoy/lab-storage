@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import os
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,15 +16,46 @@ CHUNK = 4 * 1024 * 1024
 F_NOCACHE = 48            # macOS <sys/fcntl.h>
 
 
+class SymlinkInDataset(ValueError):
+    """The dataset contains symlinks. exFAT cannot store them and a copy would silently change
+    what they point to, so datasets with symlinks are refused rather than moved."""
+
+    def __init__(self, root: Path, paths: list[str]):
+        self.root, self.paths = Path(root), paths
+        super().__init__(f"{root} contains symlinks: {', '.join(paths)}")
+
+
+def nfc(rel: str) -> str:
+    """The canonical (NFC) form of a relative path. exFAT lists names decomposed (NFD) and APFS
+    keeps them as created, so hashes and keys use NFC while files are opened by on-disk name."""
+    return unicodedata.normalize("NFC", rel)
+
+
 def iter_files(root: Path) -> list[str]:
-    """Sorted POSIX-style relative paths of every real file under root (junk skipped)."""
+    """Sorted POSIX-style relative paths (on-disk names) of every real file under root; junk is
+    skipped. Raises SymlinkInDataset if any file or folder is a symlink (dangling ones too)."""
     root = Path(root)
-    out = []
+    out, links = [], []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not is_junk(d)]
+        keep = []
+        for d in dirnames:
+            if is_junk(d):
+                continue
+            if os.path.islink(os.path.join(dirpath, d)):
+                links.append(Path(dirpath, d).relative_to(root).as_posix())
+            else:
+                keep.append(d)
+        dirnames[:] = keep
         for f in filenames:
-            if not is_junk(f):
-                out.append(Path(dirpath, f).relative_to(root).as_posix())
+            if is_junk(f):
+                continue
+            rel = Path(dirpath, f).relative_to(root).as_posix()
+            if os.path.islink(os.path.join(dirpath, f)):
+                links.append(rel)
+            else:
+                out.append(rel)
+    if links:
+        raise SymlinkInDataset(root, sorted(links))
     return sorted(out)
 
 
@@ -42,23 +74,32 @@ def _open_nocache(path: Path) -> tuple[int, bool]:
     return fd, False
 
 
-def hash_file(path: Path, *, nocache: bool = False) -> tuple[str, bool]:
-    """(sha256 hex, cache_bypassed). With nocache the read bypasses the OS page cache where the
-    platform allows, so a verify reads the device, not memory."""
+def _hash_path(path: Path, nocache: bool) -> tuple[str, bool, int]:
     h = hashlib.sha256()
     if nocache:
         fd, bypassed = _open_nocache(Path(path))
     else:
         fd, bypassed = os.open(path, os.O_RDONLY), False
+    n = 0
     try:
         while True:
             b = os.read(fd, CHUNK)
             if not b:
                 break
             h.update(b)
+            n += len(b)
     finally:
         os.close(fd)
-    return h.hexdigest(), bypassed
+    return h.hexdigest(), bypassed, n
+
+
+def hash_file(path: Path, *, nocache: bool = False) -> tuple[str, bool]:
+    """(sha256 hex, bypassed). `bypassed` means no-cache mode was SET on this read (macOS
+    F_NOCACHE, Linux POSIX_FADV_DONTNEED). It is NOT proof the bytes came from the device: on
+    macOS F_NOCACHE does not evict pages already cached, so a verify reads the device only if
+    the file was also WRITTEN without caching (transfer.copy_tree does this)."""
+    digest, bypassed, _n = _hash_path(path, nocache)
+    return digest, bypassed
 
 
 @dataclass(frozen=True)
@@ -66,22 +107,34 @@ class TreeHash:
     hexdigest: str
     n_files: int
     size_bytes: int
-    files: dict = field(repr=False, compare=False)     # rel -> (size, sha256)
+    files: dict = field(repr=False, compare=False)     # NFC rel -> (size, sha256)
+    bypassed: bool = field(default=False, compare=False)
+
+    @classmethod
+    def from_files(cls, files: dict, *, bypassed: bool = False) -> "TreeHash":
+        """Build the tree digest from already-verified per-file (size, sha256) entries keyed by
+        NFC relative path -- identical to tree_hash() over the same content."""
+        agg = hashlib.sha256()
+        total = 0
+        for rel in sorted(files):
+            size, digest = files[rel]
+            total += size
+            agg.update(f"{rel}\0{size}\0{digest}\n".encode("utf-8"))
+        return cls(agg.hexdigest(), len(files), total, dict(files), bypassed)
 
 
 def tree_hash(root: Path, *, nocache: bool = False) -> TreeHash:
     root = Path(root)
-    files = {}
-    agg = hashlib.sha256()
-    total = 0
+    files: dict = {}
+    all_bypassed = True
     for rel in iter_files(root):
-        p = root / rel
-        size = p.stat().st_size
-        digest, _ = hash_file(p, nocache=nocache)
-        files[rel] = (size, digest)
-        total += size
-        agg.update(f"{rel}\0{size}\0{digest}\n".encode("utf-8"))
-    return TreeHash(agg.hexdigest(), len(files), total, files)
+        key = nfc(rel)
+        if key in files:
+            raise ValueError(f"{root}: two names normalize to {key!r}")
+        digest, bypassed, size = _hash_path(root / rel, nocache)
+        all_bypassed = all_bypassed and bypassed
+        files[key] = (size, digest)
+    return TreeHash.from_files(files, bypassed=bool(files) and all_bypassed)
 
 
 @dataclass(frozen=True)
@@ -100,6 +153,7 @@ def diff_trees(a: TreeHash, b: TreeHash, *, mutable_paths: tuple = ()) -> Diff:
     differ = sorted(k for k in ka & kb if a.files[k] != b.files[k])
     identical = not (only_a or only_b or differ)
     mutable = lambda rel: any(fnmatch.fnmatch(rel, pat) for pat in mutable_paths)  # noqa: E731
-    sidecar_only = (not identical and not only_a and not only_b
-                    and all(mutable(r) for r in differ))
+    changed = only_a + only_b + differ
+    sidecar_only = (not identical and bool(mutable_paths)
+                    and all(mutable(r) for r in changed))
     return Diff(only_a, only_b, differ, identical=identical, sidecar_only=sidecar_only)
