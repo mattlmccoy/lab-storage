@@ -391,3 +391,52 @@ def move_dataset(src: Path, dst: Path, *, key: str | None = None,
             on_committed(res)
         fsutil.remove_tree(src)
         return res
+
+
+def resolve_conflict(src: Path, dst: Path, *, keep: str, key: str | None = None,
+                     guard: Callable[[str], str | None] | None = None,
+                     lock: Callable[[str], ContextManager] | None = None,
+                     on_committed: Callable[[MoveResult], None] | None = None) -> MoveResult:
+    """Explicit way out of a ConflictError, chosen by the user.
+    keep="source": replace the destination with the source. The old destination is set aside
+      under a fixed hidden name and removed only after the new copy is committed; a crashed
+      attempt is recovered on the next call. Then the source is deleted (by move_dataset).
+    keep="destination": the destination stays; after a durable flush, the source is deleted.
+    keep="both": change nothing; the caller records both locations."""
+    src, dst = Path(src), Path(dst)
+    key = key or src.name
+    if keep not in ("source", "destination", "both"):
+        raise ValueError(f"keep must be source, destination or both, not {keep!r}")
+    if keep == "both":
+        th = hashing.tree_hash(src)
+        return MoveResult("kept_both", key, th.hexdigest, th.n_files, th.size_bytes)
+    if guard is not None:
+        reason = guard(key)
+        if reason:
+            raise Refused(reason)
+    with (lock(key) if lock is not None else nullcontext()):
+        why = _overlap(src, dst)
+        if why:
+            raise Refused(f"{key}: {why}; refusing (it would delete the only copy)")
+        if keep == "destination":
+            th = hashing.tree_hash(dst, nocache=True)
+            res = MoveResult("already_present", key, th.hexdigest, th.n_files, th.size_bytes)
+            res.device_flushed = _require_durable(dst, key)
+            if on_committed:
+                on_committed(res)
+            fsutil.remove_tree(src)
+            return res
+        aside = dst.with_name(dst.name + REPLACED_SUFFIX + fsutil.PARTIAL_SUFFIX)
+        if dst.exists() and not aside.exists():
+            os.replace(dst, aside)               # old copy kept until the new one is committed
+        try:
+            res = move_dataset(src, dst, key=key, on_committed=on_committed)
+        except BaseException:
+            if not dst.exists() and aside.exists():
+                os.replace(aside, dst)           # the new copy never landed: put the old back
+            raise
+        try:
+            fsutil.remove_tree(aside)
+        except OSError as e:                     # the move is done; do not report it as failed
+            logger.warning("could not remove %s: %s", aside, e)
+        return res
