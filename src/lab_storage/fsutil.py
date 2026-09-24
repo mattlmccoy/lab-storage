@@ -93,29 +93,47 @@ def sync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def _open_for_sync(path: Path) -> int:
+    """A descriptor fsync accepts: Windows needs a writable handle for files; directories
+    (POSIX only) are opened read-only."""
+    if os.name == "nt" and path.is_file():
+        return os.open(path, os.O_RDWR)
+    return os.open(path, os.O_RDONLY)
+
+
 def flush_paths(paths: Iterable[Path]) -> bool:
-    """fsync every given file, sync every given directory's entries, then flush the device once.
-    Returns True when the strong device flush (macOS F_FULLFSYNC) ran; False means only
-    fsync/os.sync happened (the drive may still hold data in its own cache)."""
+    """Make `paths` durable: sync every directory's entries, fsync every file, then force the
+    device cache to stable storage once via the LAST path (file or directory).
+    Returns True when the strong flush (macOS F_FULLFSYNC) ran; False means only fsync/os.sync
+    happened. Raises FileNotFoundError for a missing path (never silently skipped)."""
     paths = [Path(p) for p in paths]
-    files = [p for p in paths if p.is_file()]
+    if not paths:
+        return False
+    for p in paths:
+        if not p.exists():
+            raise FileNotFoundError(errno.ENOENT, "cannot flush a missing path", str(p))
     for p in paths:
         if p.is_dir():
             sync_dir(p)
-    for f in files:
-        fd = os.open(f, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        else:
+            fd = _open_for_sync(p)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     strong = False
-    if files:
-        fd = os.open(files[-1], os.O_RDONLY)
+    try:
+        fd = _open_for_sync(paths[-1])
+    except OSError:                         # e.g. Windows cannot open a directory
+        fd = None
+    if fd is not None:
         try:
             strong = _full_fsync_fd(fd)
+        except OSError:
+            strong = False
         finally:
             os.close(fd)
-    if not strong and paths and hasattr(os, "sync"):
+    if not strong and hasattr(os, "sync"):
         os.sync()
     return strong
 
@@ -144,7 +162,7 @@ def atomic_write_json(path: Path, data: Any, *, durable: bool = False) -> None:
                 os.fsync(f.fileno())
         os.replace(tmp, path)
         if durable:
-            sync_dir(path.parent)
+            flush_paths([path, path.parent])   # the rename reaches the drive, not just its cache
     except BaseException:
         try:
             os.unlink(tmp)

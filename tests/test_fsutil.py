@@ -1,5 +1,9 @@
+import errno
 import json
 import os
+import stat
+import sys
+import tempfile as _tempfile
 from pathlib import Path
 
 import pytest
@@ -72,11 +76,6 @@ def test_casefold_collision_finds_a_name_differing_only_in_case(tmp_path):
     assert fs.casefold_collision(tmp_path, "Run_A") is None      # same name is not a collision
     assert fs.casefold_collision(tmp_path, "run_b") is None
     assert fs.casefold_collision(tmp_path / "missing", "x") is None
-
-
-import errno
-import stat
-import tempfile as _tempfile
 
 
 @pytest.mark.parametrize("name", ["Thumbs.db", "THUMBS.DB", "desktop.ini", "Desktop.INI"])
@@ -172,13 +171,35 @@ def test_remove_tree_passes_permission_errors_through(tmp_path, monkeypatch):
         fs.remove_tree(d)
 
 
-def test_flush_paths_accepts_files_and_directories_and_reports_strength(tmp_path):
-    f = tmp_path / "sub" / "f.bin"
-    f.parent.mkdir()
-    f.write_bytes(b"x")
-    strong = fs.flush_paths([f, f.parent])
-    assert isinstance(strong, bool)
+def test_flush_paths_fsyncs_every_file_then_flushes_the_device(tmp_path, monkeypatch):
+    a, b = tmp_path / "a.bin", tmp_path / "sub" / "b.bin"
+    b.parent.mkdir()
+    a.write_bytes(b"1")
+    b.write_bytes(b"2")
+    fsynced = []
+    real_fsync = fs.os.fsync
+    monkeypatch.setattr(fs.os, "fsync", lambda fd: (fsynced.append(fd), real_fsync(fd))[1])
+    strong = fs.flush_paths([a, b, b.parent])
+    assert len(fsynced) >= 2                      # both files (dirs may add more)
+    if sys.platform == "darwin":
+        assert strong is True
+
+
+def test_flush_paths_directory_only_still_flushes_the_device(tmp_path):
+    d = tmp_path / "run1"
+    d.mkdir()
+    strong = fs.flush_paths([d, tmp_path])
+    if sys.platform == "darwin":
+        assert strong is True                     # F_FULLFSYNC on a directory descriptor
+
+
+def test_flush_paths_empty_is_a_no_op():
     assert fs.flush_paths([]) is False
+
+
+def test_flush_paths_raises_for_a_missing_path(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        fs.flush_paths([tmp_path / "missing"])
 
 
 def test_is_read_only_raises_for_a_missing_path(tmp_path):
