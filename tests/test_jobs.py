@@ -1,11 +1,42 @@
 import json
+import subprocess
+import sys
 import threading
 
 import pytest
 
+from lab_storage import jobs as jb
 from lab_storage.jobs import JobBusy, JobError, JobStore
 
 T0, T1 = "2026-09-23T20:00:00+00:00", "2026-09-23T20:05:00+00:00"
+
+WORKER = (
+    "import sys, time\n"
+    "from lab_storage.jobs import JobStore\n"
+    "s = JobStore(sys.argv[1])\n"
+    "s.start('restore', ['a', 'b'], now='T0')\n"
+    "s.update(items_done=1, current='b', now='T0', persist=True)\n"
+    "print('started', flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
+@pytest.fixture
+def live_worker(tmp_path):
+    """A job owned by another process; killed (SIGKILL) at teardown or by the test."""
+    path = tmp_path / "jobs.json"
+    proc = subprocess.Popen([sys.executable, "-c", WORKER, str(path)],
+                            stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "started"
+    yield path, proc
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def _kill(proc):
+    proc.kill()
+    proc.wait(timeout=10)
 
 
 def test_start_update_finish_round_trip(tmp_path):
@@ -18,11 +49,58 @@ def test_start_update_finish_round_trip(tmp_path):
     assert j2.state == "done" and j2.items_done == 1 and j2.mode == "move"
 
 
-def test_a_running_job_reads_interrupted_after_restart(tmp_path):
+def test_a_second_store_observes_a_live_job_and_cannot_start_another(live_worker):
+    path, _proc = live_worker
+    gui = JobStore(path)
+    assert gui.current().state == "running" and gui.current().mode == "restore"
+    with pytest.raises(JobBusy):
+        gui.start("move", ["c"], now=T1)
+    with pytest.raises(JobError):
+        gui.update(items_done=2, now=T1)
+    with pytest.raises(JobError):
+        gui.finish("done", now=T1)
+    assert JobStore(path).current().state == "running"        # never flipped
+
+
+def test_a_crashed_owner_reads_interrupted(live_worker):
+    path, proc = live_worker
+    _kill(proc)                                                # SIGKILL: no cleanup ran
+    j = JobStore(path).current()
+    assert j.state == "interrupted" and j.mode == "restore" and j.items_done == 1
+
+
+def test_an_interrupted_job_resumes_with_its_id_and_progress(live_worker):
+    path, proc = live_worker
+    before = JobStore(path).current()
+    _kill(proc)
+    s = JobStore(path)
+    j = s.resume(now=T1)
+    assert j.state == "running" and j.job_id == before.job_id and j.mode == "restore"
+    assert j.items == ["a", "b"] and j.items_done == 1
+    s.finish("done", now=T1)
+
+
+def test_resume_needs_an_interrupted_job(tmp_path):
     s = JobStore(tmp_path / "jobs.json")
-    s.start("restore", ["a"], now=T0)
-    reloaded = JobStore(tmp_path / "jobs.json").current()
-    assert reloaded.state == "interrupted" and reloaded.mode == "restore"
+    with pytest.raises(JobError):
+        s.resume(now=T0)
+    s.start("move", ["a"], now=T0)
+    s.finish("done", now=T1)
+    with pytest.raises(JobError):
+        s.resume(now=T1)
+
+
+def test_an_observer_can_request_cancel_and_the_owner_sees_it(tmp_path):
+    p = tmp_path / "jobs.json"
+    worker = JobStore(p)
+    worker.start("move", ["a", "b"], now=T0)
+    gui = JobStore(p)                                          # same process, second instance
+    assert worker.cancel_requested() is False
+    gui.request_cancel(now=T1)
+    assert worker.cancel_requested() is True and gui.cancel_requested() is True
+    done = worker.finish("cancelled", now=T1)
+    assert done.cancel_requested is True
+    assert worker.cancel_requested() is False and gui.cancel_requested() is False
 
 
 def test_one_job_at_a_time(tmp_path):
@@ -30,6 +108,21 @@ def test_one_job_at_a_time(tmp_path):
     s.start("move", ["a"], now=T0)
     with pytest.raises(JobBusy):
         s.start("move", ["b"], now=T0)
+
+
+def test_a_failed_save_starts_nothing_and_releases_the_lock(tmp_path, monkeypatch):
+    p = tmp_path / "jobs.json"
+    s = JobStore(p)
+
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(jb, "atomic_write_json", boom)
+    with pytest.raises(OSError):
+        s.start("move", ["a"], now=T0)
+    monkeypatch.undo()
+    assert s.current() is None
+    JobStore(p).start("move", ["a"], now=T0)                   # the lock was released
 
 
 def test_mode_is_an_open_string_and_always_echoed(tmp_path):
@@ -78,19 +171,17 @@ def test_operations_without_a_running_job_are_refused(tmp_path):
         s.finish("failed", now=T1)                       # a finished job stays finished
 
 
-def test_cancel_is_requested_through_the_store(tmp_path):
-    s = JobStore(tmp_path / "jobs.json")
-    s.start("move", ["a", "b"], now=T0)
-    assert s.cancel_requested() is False
-    s.request_cancel(now=T1)
-    assert s.cancel_requested() is True
-    s.finish("cancelled", now=T1)
-    assert s.cancel_requested() is False                 # only a running job can be cancelled
-
-
-@pytest.mark.parametrize("body", ["{not json", json.dumps({"job_id": "x"}), json.dumps([1]),
-                                  json.dumps({"job_id": "x", "state": "done", "mode": "move",
-                                              "items": [], "items_total": 0, "surprise": 1})])
+@pytest.mark.parametrize("body", [
+    "{not json",
+    json.dumps({"job_id": "x"}),
+    json.dumps([1]),
+    json.dumps({"job_id": "x", "state": "done", "mode": "move", "items": [], "items_total": 0,
+                "surprise": 1}),
+    json.dumps({"job_id": "x", "state": "exploded", "mode": "move", "items": [],
+                "items_total": 0}),
+    json.dumps({"job_id": "x", "state": "done", "mode": "move", "items": "a,b",
+                "items_total": 2}),
+])
 def test_an_unreadable_job_file_raises_job_error_and_is_kept(tmp_path, body):
     p = tmp_path / "jobs.json"
     p.write_text(body, encoding="utf-8")

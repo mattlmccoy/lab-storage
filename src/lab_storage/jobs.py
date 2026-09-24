@@ -2,22 +2,30 @@
 string (move, restore, copy, ...) echoed in every snapshot, so a UI can always show what
 actually ran (Vention lesson: a MOVE once silently ran as a COPY).
 
-Thread-safe: a worker thread updates while a request handler reads; readers get copies.
-A job still `running` when the store is reopened reads `interrupted`. Cancellation is a
-flag the worker polls: pass `cancel=store.cancel_requested` to copy_tree/move_dataset."""
+A RUNNING job is proven by an OS lock (`<jobs>.lock`) held by the store that started it,
+not by the file: any other JobStore on the same file -- another instance in this process or
+another process -- is an OBSERVER that re-reads the file, cannot start or change the job, and
+can only request cancellation (`<jobs>.cancel`, polled by the owner). A job recorded as
+running whose lock nobody holds (the owner crashed) reads `interrupted` and can be resumed.
+
+Thread-safe within a store: a worker thread updates while a request handler reads copies.
+Pass `cancel=store.cancel_requested` to copy_tree/move_dataset."""
 from __future__ import annotations
 
 import copy
 import json
+import os
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from .fsutil import atomic_write_json
+from .identity import _try_lock, _unlock
 
-TERMINAL = ("done", "failed", "cancelled", "interrupted")
-# changed only through start / finish / add_error / request_cancel
+STATES = ("running", "done", "failed", "cancelled", "interrupted")
+TERMINAL = STATES[1:]
+# changed only through start / resume / finish / add_error / request_cancel
 _PROTECTED = frozenset({"job_id", "state", "mode", "items", "items_total", "started_at",
                         "errors", "cancel_requested", "updated_at"})
 
@@ -55,47 +63,108 @@ class JobSnapshot:
 _FIELDS = frozenset(f.name for f in fields(JobSnapshot))
 
 
+def _load(path: Path) -> JobSnapshot | None:
+    if not path.exists():
+        return None
+    try:
+        job = JobSnapshot(**json.loads(path.read_text(encoding="utf-8-sig")))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError) as e:
+        raise JobError(f"{path}: unreadable job file ({e}); move it aside to start fresh") from e
+    if (job.state not in STATES or not isinstance(job.items, list)
+            or not isinstance(job.errors, list) or not isinstance(job.items_total, int)
+            or not isinstance(job.mode, str)):
+        raise JobError(f"{path}: invalid job file (state={job.state!r}); move it aside")
+    return job
+
+
 class JobStore:
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._lockpath = self.path.with_name(self.path.name + ".lock")
+        self._cancelpath = self.path.with_name(self.path.name + ".cancel")
         self._lock = threading.Lock()
-        self._job: JobSnapshot | None = None
-        if self.path.exists():
-            try:
-                self._job = JobSnapshot(**json.loads(self.path.read_text(encoding="utf-8-sig")))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError) as e:
-                raise JobError(f"{self.path}: unreadable job file ({e}); move it aside to "
-                               "start fresh") from e
-            if self._job.state == "running":
-                self._job.state = "interrupted"
-                self._save()
+        self._owner_fd: int | None = None
+        self._job = _load(self.path)
+        if self._job is not None and self._job.state == "running":
+            fd = self._try_own()
+            if fd is not None:                 # nobody holds it: the owner is gone
+                try:
+                    self._job.state = "interrupted"
+                    atomic_write_json(self.path, self._job.as_dict())
+                finally:
+                    self._release(fd)
 
-    def _save(self) -> None:
-        atomic_write_json(self.path, self._job.as_dict())
+    # -- ownership -------------------------------------------------------------------
+    def _try_own(self) -> int | None:
+        fd = os.open(self._lockpath, os.O_CREAT | os.O_RDWR, 0o644)
+        if _try_lock(fd):
+            return fd
+        os.close(fd)
+        return None
 
-    def _running(self) -> JobSnapshot:
-        if self._job is None or self._job.state != "running":
+    @staticmethod
+    def _release(fd: int) -> None:
+        try:
+            _unlock(fd)
+        finally:
+            os.close(fd)
+
+    def _owned(self) -> JobSnapshot:
+        if self._owner_fd is None:
+            live = _load(self.path)
+            if live is not None and live.state == "running":
+                raise JobError("another store owns the running job; observers can only read "
+                               "and request_cancel()")
             raise JobError("no running job")
         return self._job
 
+    # -- reading ---------------------------------------------------------------------
     def current(self) -> JobSnapshot | None:
         with self._lock:
+            if self._owner_fd is None:
+                self._job = _load(self.path)   # observers always see the file
             return copy.deepcopy(self._job)
 
     def cancel_requested(self) -> bool:
         with self._lock:
-            return bool(self._job is not None and self._job.state == "running"
-                        and self._job.cancel_requested)
+            job = self._job if self._owner_fd is not None else _load(self.path)
+            if job is None or job.state != "running":
+                return False
+            return job.cancel_requested or self._cancelpath.exists()
+
+    # -- lifecycle -------------------------------------------------------------------
+    def _begin(self, job: JobSnapshot) -> JobSnapshot:
+        if self._owner_fd is not None:
+            raise JobBusy(f"job {self._job.job_id} is still running")
+        fd = self._try_own()
+        if fd is None:
+            raise JobBusy("another store is running a job on this file")
+        try:
+            self._cancelpath.unlink(missing_ok=True)
+            atomic_write_json(self.path, job.as_dict())
+        except BaseException:
+            self._release(fd)
+            raise
+        self._owner_fd, self._job = fd, job
+        return copy.deepcopy(job)
 
     def start(self, mode: str, items: list, *, now: str) -> JobSnapshot:
         with self._lock:
-            if self._job is not None and self._job.state == "running":
-                raise JobBusy(f"job {self._job.job_id} is still running")
-            self._job = JobSnapshot(job_id=uuid.uuid4().hex[:12], state="running", mode=mode,
-                                    items=list(items), items_total=len(items),
-                                    started_at=now, updated_at=now)
-            self._save()
-            return copy.deepcopy(self._job)
+            job = JobSnapshot(job_id=uuid.uuid4().hex[:12], state="running", mode=mode,
+                              items=list(items), items_total=len(items),
+                              started_at=now, updated_at=now)
+            return self._begin(job)
+
+    def resume(self, *, now: str) -> JobSnapshot:
+        """Continue an interrupted job: same id, mode, items and progress; the adapter picks up
+        after items_done (the copy journal makes re-copying cheap and safe)."""
+        with self._lock:
+            old = self._job if self._owner_fd is not None else _load(self.path)
+            if old is None or old.state != "interrupted":
+                raise JobError("only an interrupted job can be resumed")
+            job = copy.deepcopy(old)
+            job.state, job.cancel_requested, job.updated_at = "running", False, now
+            return self._begin(job)
 
     def update(self, *, now: str, persist: bool = False, **changes) -> JobSnapshot:
         unknown = set(changes) - _FIELDS
@@ -103,37 +172,47 @@ class JobStore:
             raise JobError(f"JobSnapshot has no field(s) {sorted(unknown)}")
         protected = set(changes) & _PROTECTED
         if protected:
-            raise JobError(f"{sorted(protected)} change only via start/finish/add_error/"
-                           "request_cancel")
+            raise JobError(f"{sorted(protected)} change only via start/resume/finish/"
+                           "add_error/request_cancel")
         with self._lock:
-            job = self._running()
+            job = self._owned()
             for k, v in changes.items():
                 setattr(job, k, v)
             job.updated_at = now
             if persist:
-                self._save()
+                atomic_write_json(self.path, job.as_dict())
             return copy.deepcopy(job)
 
     def add_error(self, msg: str, *, now: str) -> None:
         with self._lock:
-            job = self._running()
+            job = self._owned()
             job.errors.append(msg)
             job.updated_at = now
-            self._save()
+            atomic_write_json(self.path, job.as_dict())
 
     def request_cancel(self, *, now: str) -> None:
+        """Owner or observer. Observers signal through the cancel file the owner polls."""
         with self._lock:
-            job = self._running()
-            job.cancel_requested = True
-            job.updated_at = now
-            self._save()
+            if self._owner_fd is not None:
+                self._job.cancel_requested = True
+                self._job.updated_at = now
+                atomic_write_json(self.path, self._job.as_dict())
+                return
+            live = _load(self.path)
+            if live is None or live.state != "running":
+                raise JobError("no running job")
+            self._cancelpath.write_text(now, encoding="utf-8")
 
     def finish(self, state: str, *, now: str) -> JobSnapshot:
         if state not in TERMINAL:
             raise JobError(f"finish state must be one of {TERMINAL}")
         with self._lock:
-            job = self._running()
+            job = self._owned()
+            job.cancel_requested = job.cancel_requested or self._cancelpath.exists()
             job.state = state
             job.updated_at = now
-            self._save()
+            atomic_write_json(self.path, job.as_dict())
+            self._cancelpath.unlink(missing_ok=True)
+            fd, self._owner_fd = self._owner_fd, None
+            self._release(fd)
             return copy.deepcopy(job)
