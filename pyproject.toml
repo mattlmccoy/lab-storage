@@ -1,6 +1,6 @@
 [project]
 name = "lab-storage"
-version = "0.1.0"
+version = "0.1.1"
 description = "Find external drives, move datasets to and from them with full verification, and keep a catalog so offline data stays visible."
 readme = "README.md"
 license = "MIT"

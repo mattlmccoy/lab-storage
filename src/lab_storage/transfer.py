@@ -73,7 +73,7 @@ def _copy_stream(src: Path, dst: Path) -> tuple[str, int]:
     Returns (sha256, bytes streamed) -- the size of what was actually hashed and written."""
     h = hashlib.sha256()
     n = 0
-    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | hashing.O_BINARY, 0o644)
     try:
         if sys.platform == "darwin":
             import fcntl

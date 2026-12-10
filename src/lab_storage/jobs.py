@@ -89,7 +89,7 @@ class JobStore:
     # -- ownership -------------------------------------------------------------------
     def _try_own(self) -> int | None:
         self._lockpath.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self._lockpath, os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(self._lockpath, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o644)
         try:
             got = _try_lock(fd)
         except MarkerError as e:

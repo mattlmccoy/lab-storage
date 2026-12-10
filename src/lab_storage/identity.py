@@ -130,7 +130,7 @@ def _locked(lock: Path, timeout: float):
     """Exclusive OS advisory lock on `lock`. The file is NEVER deleted: unlinking a locked file
     lets a second writer lock a fresh inode. A crashed holder or a yanked drive releases the
     lock with the process or mount, so no staleness heuristic is needed."""
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o644)
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o644)
     try:
         deadline = time.monotonic() + timeout
         while not _try_lock(fd):
