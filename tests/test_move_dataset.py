@@ -444,6 +444,7 @@ def test_a_failed_rename_back_is_reported_not_hidden(tmp_path):
     assert isinstance(e.value.__cause__, RuntimeError) and (src / "new.bin").exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="directory chmod does not block deletes on Windows")
 def test_a_source_that_cannot_be_removed_is_refused_before_copying(tmp_path):
     src, dst = tmp_path / "l" / "run1", tmp_path / "d" / "run1"
     _tree(src, {"a": b"1"})

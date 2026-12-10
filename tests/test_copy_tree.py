@@ -114,6 +114,7 @@ def test_destination_is_written_without_caching(tmp_path, monkeypatch):
     assert (tmp_path / "d").read_bytes() == b"x" * 1000
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain a newline")
 def test_journal_is_json_lines_and_survives_a_torn_last_line(tmp_path):
     src, dst = tmp_path / "src", tmp_path / "dst"
     _tree(src, {"a": b"1", "we\nird": b"2"})

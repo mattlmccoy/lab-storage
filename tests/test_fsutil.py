@@ -97,6 +97,7 @@ def test_space_needed_counts_directories_and_appledouble_sidecars():
     assert fat == int((10 + 2 + (10 + 2)) * mib * 1.05)  # + a ._ sidecar per file and dir
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes; Windows only has a read-only bit")
 def test_atomic_write_json_keeps_the_existing_mode(tmp_path):
     p = tmp_path / "shared.json"
     p.write_text("{}", encoding="utf-8")
