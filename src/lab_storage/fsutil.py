@@ -21,6 +21,10 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+# Windows opens os.open() descriptors in TEXT mode unless O_BINARY is set: reads stop at 0x1A and
+# writes turn LF into CRLF, so a copy differed from its source and its hash check failed. 0 elsewhere.
+O_BINARY = getattr(os, "O_BINARY", 0)
+
 JUNK_NAMES = frozenset({".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd",
                         "System Volume Information", "$RECYCLE.BIN",
                         ".lab-storage-journal"})  # lab-storage's own resume journal
@@ -123,7 +127,7 @@ def _full_fsync_fd(fd: int) -> bool:
 def sync_dir(path: Path) -> None:
     """Persist a directory's entries (renames, creations) where the platform allows it."""
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | O_BINARY)
     except OSError:                  # e.g. Windows cannot open directories
         return
     try:
@@ -138,8 +142,8 @@ def _open_for_sync(path: Path) -> int:
     """A descriptor fsync accepts: Windows needs a writable handle for files; directories
     (POSIX only) are opened read-only."""
     if os.name == "nt" and path.is_file():
-        return os.open(path, os.O_RDWR)
-    return os.open(path, os.O_RDONLY)
+        return os.open(path, os.O_RDWR | O_BINARY)
+    return os.open(path, os.O_RDONLY | O_BINARY)
 
 
 def flush_paths(paths: Iterable[Path]) -> bool:

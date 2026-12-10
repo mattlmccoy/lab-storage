@@ -1,3 +1,4 @@
+import sys
 import json
 import logging
 import os
@@ -44,6 +45,7 @@ def test_linux_rule_ported_not_captured():
     assert not dr.is_external(root, "linux")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Mac mount paths; realpath rewrites them to a drive letter on Windows")
 def test_fs_type_of_uses_the_longest_mount_prefix():
     parts = _mac_parts()
     assert dr.fs_type_of("/Volumes/FLIR SSD/HEATR-data/outputs_eqs", parts=parts) == "exfat"
@@ -106,6 +108,7 @@ def test_fs_type_of_follows_symlinks(tmp_path):
     assert dr.fs_type_of(str(link / "HEATR-data" / "run1"), parts=parts) == "exfat"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Mac mount paths; realpath rewrites them to a drive letter on Windows")
 def test_fs_type_of_ignores_case_on_macos_and_windows():
     parts = _mac_parts()
     assert dr.fs_type_of("/volumes/flir ssd/x", parts=parts, platform="darwin") == "exfat"

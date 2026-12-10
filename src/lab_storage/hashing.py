@@ -12,6 +12,10 @@ from pathlib import Path
 
 from .fsutil import is_junk
 
+# Windows opens os.open() descriptors in TEXT mode unless O_BINARY is set: reads stop at 0x1A and
+# writes turn LF into CRLF, so a copy differed from its source and its hash check failed. 0 elsewhere.
+O_BINARY = getattr(os, "O_BINARY", 0)
+
 CHUNK = 4 * 1024 * 1024
 F_NOCACHE = 48            # macOS <sys/fcntl.h>
 
@@ -60,7 +64,7 @@ def iter_files(root: Path) -> list[str]:
 
 
 def _open_nocache(path: Path) -> tuple[int, bool]:
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | O_BINARY)
     try:
         if sys.platform == "darwin":
             import fcntl
@@ -95,7 +99,7 @@ def evict(path: Path) -> bool:
                               ctypes.c_int, ctypes.c_int64]
         libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | O_BINARY)
         try:
             addr = libc.mmap(None, size, _PROT_READ, _MAP_SHARED, fd, 0)
             if addr is None or addr == ctypes.c_void_p(-1).value:
@@ -109,7 +113,7 @@ def evict(path: Path) -> bool:
             os.close(fd)
         return True
     if hasattr(os, "posix_fadvise"):
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | O_BINARY)
         try:
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
@@ -124,7 +128,7 @@ def _hash_path(path: Path, nocache: bool) -> tuple[str, bool, int]:
         evict(Path(path))                  # F_NOCACHE alone does not drop cached pages
         fd, bypassed = _open_nocache(Path(path))
     else:
-        fd, bypassed = os.open(path, os.O_RDONLY), False
+        fd, bypassed = os.open(path, os.O_RDONLY | O_BINARY), False
     n = 0
     try:
         while True:
